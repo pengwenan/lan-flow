@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
 
-const OUT = path.join(__dirname, '..', 'public', 'icons');
+const OUT = path.join(__dirname, '..', 'src', 'icons');
 fs.mkdirSync(OUT, { recursive: true });
 
 // ---- PNG 编码 ----

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
-// 把 public/ 打包到 dist/：
+// 把 src/ 打包到 dist/：
 //   1. 整目录复制（html / 图标 / manifest / sw / js / css）
 //   2. 在 dist 内原地压缩 JS / CSS，保持原文件名（引用路径无需改动）
 //   3. sw.js 原样保留（注册路径写死 /sw.js，且需保留其缓存语义）
@@ -11,7 +11,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const ROOT = path.join(__dirname, '..');
-const SRC = path.join(ROOT, 'public');
+const SRC = path.join(ROOT, 'src');
 const DIST = path.join(ROOT, 'dist');
 
 const MINIFY_EXT = new Set(['.js', '.css']);

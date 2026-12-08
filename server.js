@@ -2,14 +2,9 @@
 'use strict';
 
 /**
- * LAN Drop - 局域网多终端互传文件
- * 零第三方依赖，仅使用 Node.js 内置模块，完全离线可用。
- *
- * 服务端只做三件轻活：
- *   1. 托管静态页面
- *   2. SSE 房间：在线设备列表 + WebRTC 信令转发
- *   3. HTTP 文件中继：WebRTC 直连失败时的自动兜底通道
- * 文件正文优先走浏览器之间的 WebRTC DataChannel，不经过本机磁盘。
+ * LAN Drop - 局域网多终端文件互传
+ * Hono 只做路由 / JSON；SSE 与文件中继直接操作 Node 原始请求响应。
+ * 文件正文优先走 WebRTC DataChannel；直连失败时上传即落盘，通知对端下载。
  */
 
 const http = require('node:http');
@@ -18,18 +13,27 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
+const { Hono } = require('hono');
+const { serve } = require('@hono/node-server');
+const { RESPONSE_ALREADY_SENT } = require('@hono/node-server/utils/response');
 
+// ---------------------------------------------------------------- 常量
 const PORT = Number(process.env.PORT) || 8787;
 const BIND = process.env.BIND || '0.0.0.0';
-// 优先服务打包产物 dist/；未构建时回退到源码 public/
-const DIST_DIR = path.join(__dirname, 'dist');
-const PUBLIC_DIR = fs.existsSync(DIST_DIR) ? DIST_DIR : path.join(__dirname, 'public');
+// LAN_DROP_ROOT：二进制打包时把静态资源根指到二进制所在目录
+const ROOT_DIR = process.env.LAN_DROP_ROOT || __dirname;
+const DIST_DIR = path.join(ROOT_DIR, 'dist');
+const SRC_DIR = fs.existsSync(DIST_DIR) ? DIST_DIR : path.join(ROOT_DIR, 'src');
 const TMP_DIR = path.join(os.tmpdir(), 'lan-drop-' + process.pid);
 const FILE_TTL = 15 * 60 * 1000;
 const HEARTBEAT = 20000;
+// 单个 SSE 客户端的排队上限；慢客户端超限直接断开，让前端重连
+const SSE_QUEUE_LIMIT = 512 * 1024;
+const UPLOAD_TIMEOUT = 10 * 60 * 1000;
 
 fs.mkdirSync(TMP_DIR, { recursive: true });
 
+// ---------------------------------------------------------------- MIME 与地址工具
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -68,379 +72,458 @@ function lanAddresses() {
   return found.map((a) => ({ ...a, url: 'http://' + a.ip + ':' + PORT }));
 }
 
+// ---------------------------------------------------------------- 接收白名单
+// 目标设备 id → 允许向它发送的设备 id 集合（含 '*' 表示全部）。
+// 没有记录 = 还没上报过选择，兼容首次连接；一旦上报，只放行列表内的设备。
+/** @type {Map<string, Set<string>>} */
+const allowIn = new Map();
+
+function normalizeAllow(list) {
+  const out = new Set();
+  for (const v of list) {
+    if (v === '*') { out.add('*'); continue; }
+    const s = String(v || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+    if (s) out.add(s);
+  }
+  return out;
+}
+
+function allowOf(id) {
+  const set = allowIn.get(id);
+  return set ? [...set] : null;
+}
+
+/** targetId 是否愿意接收 fromId 发来的数据 */
+function allowsIn(targetId, fromId) {
+  const set = allowIn.get(targetId);
+  if (!set) return true;
+  if (set.has('*')) return true;
+  return set.has(String(fromId || ''));
+}
+
+/** 解析收件人列表，按各接收方的白名单过滤（在线 + 允许发件人才算数） */
+function pickTargets(to, from) {
+  const want = to === '*' ? [...clients.keys()] : String(to).split(',');
+  const ok = [];
+  let declined = 0;
+  for (const tid of new Set(want)) {
+    if (!tid || tid === from) continue;
+    if (!clients.has(tid)) continue;
+    if (!allowsIn(tid, from)) { declined++; continue; }
+    ok.push(tid);
+  }
+  return { ok, declined };
+}
+
 function short(list) {
-  return list.map((c) => ({ id: c.id, name: c.name, joinedAt: c.joinedAt }));
+  return list.map((c) => ({ id: c.id, name: c.name, joinedAt: c.joinedAt, allow: allowOf(c.id) }));
 }
 
-function json(res, code, data) {
-  const body = JSON.stringify(data);
-  res.writeHead(code, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(body),
-    'Cache-Control': 'no-store'
-  });
-  res.end(body);
+// ---------------------------------------------------------------- mDNS 候选修复
+// Chromium 会把 host candidate 里的 IPv4 换成 <uuid>.local；用真实 IP 补一条候选。
+const IPV4 = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+
+/** 真实 IP 只认 socket，绝不信任 X-Forwarded-For */
+function realIpOf(incoming) {
+  let ip = (incoming.socket && incoming.socket.remoteAddress) || '';
+  if (ip.startsWith('::ffff:')) ip = ip.slice(7);
+  if (!IPV4.test(ip)) return '';
+  if (ip.startsWith('127.') || ip.startsWith('169.254.') || ip === '0.0.0.0') return '';
+  return ip;
 }
 
-function readBody(req, limit = 2 * 1024 * 1024) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let len = 0;
-    req.on('data', (c) => {
-      len += c.length;
-      if (len > limit) {
-        reject(new Error('body too large'));
-        req.destroy();
-      } else chunks.push(c);
-    });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', reject);
-  });
+/** 把 candidate 里的 .local 主机名换成真实 IP；换不了就返回空 */
+function deLocalize(candidate, ip) {
+  if (!ip || !/\.local/i.test(candidate)) return '';
+  const out = candidate.replace(/\s(\S+\.local)\s/, ' ' + ip + ' ');
+  return out === candidate ? '' : out;
+}
+
+/** SDP 里每条 .local 候选后面追加一条真实 IP 候选 */
+function withRealCandidates(sdp, ip) {
+  if (!ip || typeof sdp !== 'string' || !/\.local/i.test(sdp)) return sdp;
+  const lines = sdp.split(/\r?\n/);
+  const out = [];
+  for (const line of lines) {
+    out.push(line);
+    if (line.startsWith('a=candidate:')) {
+      const alt = deLocalize(line.slice(2), ip);
+      if (alt) out.push('a=' + alt);
+    }
+  }
+  return out.join('\r\n');
+}
+
+// ---------------------------------------------------------------- JSON 工具
+function json(c, code, data) {
+  return c.json(data, code, { 'Content-Type': 'application/json; charset=utf-8' });
+}
+
+/** 小 JSON 请求体；提前拒绝前已由调用方 drain 或由这里 resume */
+async function readJson(c, limit = 2 * 1024 * 1024) {
+  const incoming = c.env.incoming;
+  if (Number(incoming.headers['content-length'] || 0) > limit) {
+    incoming.resume();
+    return null;
+  }
+  try {
+    return await c.req.json();
+  } catch (_) {
+    incoming.resume();
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------- 房间状态
-/** @type {Map<string, {id:string,name:string,res:import('node:http').ServerResponse,joinedAt:number}>} */
+/** @type {Map<string, {id:string,name:string,res:import('node:http').ServerResponse,joinedAt:number,queue:string[],queued:number,writing:boolean,dead:boolean,timer:any}>} */
 const clients = new Map();
 /** @type {Map<string, {name:string,path:string,created:number}>} */
 const files = new Map();
-/** @type {Map<string, {fid:string,name:string,size:number,buf:Buffer[],eof:boolean,aborted:boolean,src:import('node:http').IncomingMessage|null,subs:Set<import('node:http').ServerResponse>,last:number}>} */
-const streams = new Map();
+/** 上传中的 fid → 终止入口，所有失败路径都走这里的 abort */
+/** @type {Map<string, {created:number,abort:() => void}>} */
+const uploads = new Map();
 
-function sseSend(res, event, data) {
-  try {
-    res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n');
-    return true;
-  } catch (_) {
-    return false;
+// ---------------------------------------------------------------- SSE 工具（有界队列）
+function dropClient(client) {
+  if (client.dead) return;
+  client.dead = true;
+  clearInterval(client.timer);
+  client.queue.length = 0;
+  client.queued = 0;
+  if (clients.get(client.id) === client) {
+    clients.delete(client.id);
+    broadcast('peer-left', { id: client.id });
   }
+  try { client.res.destroy(); } catch (_) { /* ignore */ }
+}
+
+function flush(client) {
+  if (client.dead || client.writing) return;
+  while (client.queue.length) {
+    const chunk = client.queue.shift();
+    client.queued -= Buffer.byteLength(chunk);
+    let ok;
+    try { ok = client.res.write(chunk); }
+    catch (_) { dropClient(client); return; }
+    if (!ok) {
+      // write 返回 false：等 drain 再继续，避免慢客户端无界缓冲
+      client.writing = true;
+      client.res.once('drain', () => { client.writing = false; flush(client); });
+      return;
+    }
+  }
+}
+
+function queueChunk(client, chunk) {
+  if (client.dead) return false;
+  const bytes = Buffer.byteLength(chunk);
+  if (client.queued + bytes > SSE_QUEUE_LIMIT) { dropClient(client); return false; }
+  client.queue.push(chunk);
+  client.queued += bytes;
+  flush(client);
+  return true;
+}
+
+function sseSend(client, event, data) {
+  return queueChunk(client, 'event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n');
 }
 
 function broadcast(event, data, exceptId) {
   for (const c of clients.values()) {
-    if (c.id !== exceptId) sseSend(c.res, event, data);
+    if (c.id !== exceptId) sseSend(c, event, data);
   }
 }
+
+function notifyClient(id, event, data) {
+  const c = id && clients.get(id);
+  if (c) sseSend(c, event, data);
+}
+
+// ---------------------------------------------------------------- 路由
+const app = new Hono();
+
+app.get('/api/info', (c) => json(c, 200, {
+  ok: true,
+  port: PORT,
+  addresses: lanAddresses(),
+  peers: clients.size,
+  roster: short([...clients.values()]),
+  relayTTL: FILE_TTL
+}));
+
+// SSE：服务端外部广播模型，不使用 streamSSE
+app.get('/api/join', (c) => {
+  const incoming = c.env.incoming;
+  const outgoing = c.env.outgoing;
+  let id = (c.req.query('id') || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+  if (!id) id = crypto.randomBytes(6).toString('hex');
+  const name = (c.req.query('name') || '').trim().slice(0, 40) || '未命名设备';
+
+  outgoing.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no'
+  });
+  outgoing.write(': connected\n\n');
+
+  const prev = clients.get(id);
+  if (prev) { try { prev.res.end(); } catch (_) { /* already gone */ } }
+  const client = {
+    id, name, res: outgoing, joinedAt: Date.now(),
+    queue: [], queued: 0, writing: false, dead: false, timer: null
+  };
+  clients.set(id, client);
+
+  sseSend(client, 'hello', { id, name, addresses: lanAddresses() });
+  sseSend(client, 'roster', { peers: roster() });
+  broadcast('peer-joined', { peer: { id, name, joinedAt: client.joinedAt, allow: allowOf(id) } }, id);
+  if (prev && prev.name !== name) broadcast('peer-updated', { id, name });
+
+  client.timer = setInterval(() => {
+    if (client.queued < 16 * 1024) queueChunk(client, ': ka\n\n');
+  }, HEARTBEAT);
+  client.timer.unref();
+
+  const cleanup = () => {
+    // 同 id 重连：旧连接关闭时绝不能删掉新 client
+    if (clients.get(id) && clients.get(id).res === outgoing) {
+      clients.delete(id);
+      broadcast('peer-left', { id });
+    }
+    clearInterval(client.timer);
+    client.queue.length = 0;
+    client.queued = 0;
+  };
+  outgoing.on('close', cleanup);
+  incoming.on('aborted', cleanup);
+  return RESPONSE_ALREADY_SENT;
+});
 
 function roster() {
   return short([...clients.values()]);
 }
 
-// ---------------------------------------------------------------- 请求分发
-const server = http.createServer(async (req, res) => {
-  const u = new URL(req.url, 'http://localhost');
-  const q = u.searchParams;
-
-  try {
-    // 接入信息：局域网地址列表，前端据此生成二维码
-    if (u.pathname === '/api/info' && req.method === 'GET') {
-      return json(res, 200, {
-        ok: true,
-        port: PORT,
-        addresses: lanAddresses(),
-        peers: clients.size,
-        relayTTL: FILE_TTL
-      });
-    }
-
-    // SSE 长连接：加入房间 / 断线重连
-    if (u.pathname === '/api/join' && req.method === 'GET') {
-      let id = (q.get('id') || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
-      if (!id) id = crypto.randomBytes(6).toString('hex');
-      let name = (q.get('name') || '').trim().slice(0, 40) || '未命名设备';
-
-      res.writeHead(200, {
-        'Content-Type': 'text/event-stream; charset=utf-8',
-        'Cache-Control': 'no-cache, no-transform',
-        Connection: 'keep-alive',
-        'X-Accel-Buffering': 'no'
-      });
-      res.write(': connected\n\n');
-
-      const prev = clients.get(id);
-      if (prev) {
-        try { prev.res.end(); } catch (_) { /* already gone */ }
-      }
-      const client = { id, name, res, joinedAt: Date.now() };
-      clients.set(id, client);
-
-      sseSend(res, 'hello', { id, name, addresses: lanAddresses() });
-      sseSend(res, 'roster', { peers: roster() });
-      broadcast('peer-joined', { peer: { id, name, joinedAt: client.joinedAt } }, id);
-
-      const timer = setInterval(() => {
-        try { res.write(': ka\n\n'); } catch (_) { /* ignore */ }
-      }, HEARTBEAT);
-      timer.unref();
-
-      const cleanup = () => {
-        clearInterval(timer);
-        if (clients.get(id) && clients.get(id).res === res) {
-          clients.delete(id);
-          broadcast('peer-left', { id });
-        }
-      };
-      res.on('close', cleanup);
-      req.on('aborted', cleanup);
-      return;
-    }
-
-    // 设备改名
-    if (u.pathname === '/api/rename' && req.method === 'POST') {
-      const body = JSON.parse((await readBody(req)) || '{}');
-      const c = clients.get(body.id);
-      if (!c) return json(res, 404, { error: 'offline' });
-      c.name = String(body.name || '').trim().slice(0, 40) || '未命名设备';
-      broadcast('peer-updated', { id: c.id, name: c.name });
-      return json(res, 200, { ok: true, name: c.name });
-    }
-
-    // 文本消息：服务端即时广播（文本很小，走 SSE，不依赖 WebRTC 是否连通）
-    if (u.pathname === '/api/text' && req.method === 'POST') {
-      const body = JSON.parse((await readBody(req, 64 * 1024)) || '{}');
-      const text = String(body.text == null ? '' : body.text).replace(/\r/g, '').slice(0, 8000).trim();
-      if (!text) return json(res, 400, { error: 'empty text' });
-      const from = String(body.from || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
-      const fromName = String(body.fromName || '某台设备').trim().slice(0, 40) || '某台设备';
-      const to = String(body.to || '*');
-      const payload = {
-        id: String(body.id || '').slice(0, 64),
-        text, from, fromName, time: Date.now()
-      };
-      const targets = to === '*' ? [...clients.keys()] : to.split(',');
-      let sent = 0;
-      for (const tid of new Set(targets)) {
-        if (!tid || tid === from) continue;
-        const t = clients.get(tid);
-        if (t && sseSend(t.res, 'text-message', payload)) sent++;
-      }
-      return json(res, 200, { ok: true, sent });
-    }
-
-    // WebRTC 信令转发：offer / answer / candidate
-    if (u.pathname === '/api/signal' && req.method === 'POST') {
-      const body = JSON.parse((await readBody(req)) || '{}');
-      const target = clients.get(body.to);
-      if (!target) return json(res, 404, { error: 'peer offline' });
-      if (!sseSend(target.res, 'signal', { from: body.from, data: body.data })) {
-        return json(res, 502, { error: 'peer gone' });
-      }
-      return json(res, 200, { ok: true });
-    }
-
-    // HTTP 中继：上传（原始二进制流直接落临时文件，不占内存）
-    if (u.pathname === '/api/relay/upload' && req.method === 'POST') {
-      const name = (q.get('name') || 'file.bin').slice(0, 300);
-      const to = q.get('to') || '*';
-      const from = q.get('from') || '';
-      const fromName = q.get('fromName') || '某台设备';
-      const fid = crypto.randomBytes(10).toString('hex');
-      const dest = path.join(TMP_DIR, fid);
-      const ws = fs.createWriteStream(dest);
-      let aborted = false;
-
-      req.on('aborted', () => {
-        aborted = true;
-        ws.destroy();
-        try { fs.unlinkSync(dest); } catch (_) { /* ignore */ }
-      });
-      ws.on('error', (e) => {
-        try { fs.unlinkSync(dest); } catch (_) { /* ignore */ }
-        if (!res.headersSent) json(res, 500, { error: e.message });
-      });
-      ws.on('finish', () => {
-        if (aborted) {
-          try { fs.unlinkSync(dest); } catch (_) { /* ignore */ }
-          return;
-        }
-        const st = fs.statSync(dest);
-        files.set(fid, { name, path: dest, created: Date.now() });
-        const payload = {
-          fid, name, size: st.size, from, fromName,
-          url: '/api/relay/file/' + fid
-        };
-        const targets = to === '*' ? [...clients.keys()] : to.split(',');
-        for (const tid of new Set(targets)) {
-          if (!tid || tid === from) continue;
-          const t = clients.get(tid);
-          if (t) sseSend(t.res, 'relay-file', payload);
-        }
-        if (!res.writableEnded) json(res, 200, { ok: true, fid, size: st.size });
-      });
-      req.pipe(ws);
-      return;
-    }
-
-    // 流式中继上传：上传流直接管道转发给接收方，不落盘、不等传完
-    if (u.pathname === '/api/relay/stream' && req.method === 'POST') {
-      const name = (q.get('name') || 'file.bin').slice(0, 300);
-      const to = q.get('to') || '*';
-      const from = q.get('from') || '';
-      const fromName = q.get('fromName') || '某台设备';
-      const size = Number(q.get('size')) || 0;
-      const fid = crypto.randomBytes(10).toString('hex');
-      const st = {
-        fid, name, size, buf: [], eof: false, aborted: false, live: false,
-        expected: 0, src: null, subs: new Set(), last: Date.now()
-      };
-      streams.set(fid, st);
-
-      // 把缓冲中属于某个订阅者尚未收到的部分补发给它（按各自游标，不重不漏）
-      const pumpTo = (s) => {
-        while (s._cursor < st.buf.length) {
-          if (s.destroyed) return;
-          s.write(st.buf[s._cursor++]);
-        }
-      };
-
-      const payload = { fid, name, size, from, fromName, url: '/api/relay/stream/' + fid };
-      const targets = to === '*' ? [...clients.keys()] : to.split(',');
-      for (const tid of new Set(targets)) {
-        if (!tid || tid === from) continue;
-        const t = clients.get(tid);
-        // 记录通知到的目标数：全部就位后才切换直播，避免有设备漏收
-        if (t && sseSend(t.res, 'relay-start', payload)) st.expected++;
-      }
-
-      const fail = () => {
-        st.aborted = true; st.eof = true;
-        for (const s of st.subs) { try { s.destroy(); } catch (_) { /* ignore */ } }
-        st.subs.clear();
-        st.buf.length = 0;
-        streams.delete(fid);
-      };
-
-      st.src = req;
-      req.on('aborted', fail);
-      req.on('error', fail);
-      req.on('data', (chunk) => {
-        st.last = Date.now();
-        if (st.aborted) return;
-        if (!st.live && st.subs.size >= st.expected) {
-          // 目标全部就位：按游标把积压缓冲各自补齐，然后切直播
-          st.live = true;
-          for (const s of st.subs) pumpTo(s);
-          st.buf.length = 0;
-        }
-        if (!st.live) {
-          // 还有接收方没连上：先短缓冲（上限 96MB），防止有设备漏收
-          st.buf.push(chunk);
-          let n = 0;
-          for (const c of st.buf) n += c.length;
-          if (n > 96 * 1024 * 1024) { fail(); try { req.destroy(); } catch (_) { /* ignore */ } }
-          return;
-        }
-        let need = false;
-        for (const s of st.subs) {
-          if (!s.destroyed && !s.write(chunk)) need = true;
-        }
-        // 最慢的订阅者反压：暂停上传流，谁写不下就等谁
-        if (need && !req.isPaused()) req.pause();
-      });
-      req.on('end', () => {
-        st.eof = true;
-        if (st.aborted) return;
-        const hadSubs = st.subs.size > 0;
-        for (const s of [...st.subs]) {
-          pumpTo(s);
-          try { s.end(); } catch (_) { /* ignore */ }
-        }
-        st.subs.clear();
-        if (!hadSubs && st.buf.length) {
-          // 一个订阅者都没来（小文件 / 快网络）：保留缓冲 5 秒宽限，别急着删
-          const t = setTimeout(() => { st.buf.length = 0; streams.delete(fid); }, 5000);
-          t.unref();
-        } else {
-          st.buf.length = 0;
-          streams.delete(fid);
-        }
-        if (!res.writableEnded) json(res, 200, { ok: true, fid, size });
-      });
-      return;
-    }
-
-    // 流式中继下载：接收方以 GET 加入，实时消费上传流
-    if (u.pathname.startsWith('/api/relay/stream/') && req.method === 'GET') {
-      const fid = u.pathname.slice('/api/relay/stream/'.length).replace(/[^a-zA-Z0-9]/g, '');
-      const st = streams.get(fid);
-      if (!st || st.aborted) return json(res, 404, { error: 'expired' });
-      const headers = {
-        'Content-Type': mimeOf(st.name),
-        'Cache-Control': 'no-store',
-        'Access-Control-Allow-Origin': '*'
-      };
-      if (st.size) headers['Content-Length'] = st.size;
-      res.writeHead(200, headers);
-      const done = () => {
-        st.subs.delete(res);
-        if (st.eof && st.subs.size === 0) { st.buf.length = 0; streams.delete(fid); }
-      };
-      res.on('close', done);
-      res.on('finish', done);
-      st.subs.add(res);
-      res._cursor = 0;
-      // 加入即按游标补发已缓冲的数据（不取走缓冲，其他订阅者不受影响）
-      for (const c of st.buf) { if (!res.destroyed) res.write(st.buf[res._cursor++]); }
-      if (st.eof) { done(); try { res.end(); } catch (_) { /* ignore */ } return; }
-      res.on('drain', () => {
-        const src = st.src;
-        if (src && !src.destroyed && src.isPaused()) {
-          let need = false;
-          for (const s of st.subs) { if (s.writableNeedDrain) need = true; }
-          if (!need) src.resume();
-        }
-      });
-      return;
-    }
-
-    // HTTP 中继：下载（旧版兜底，保留兼容）
-    if (u.pathname.startsWith('/api/relay/file/') && req.method === 'GET') {
-      const fid = u.pathname.slice('/api/relay/file/'.length).replace(/[^a-zA-Z0-9]/g, '');
-      const f = files.get(fid);
-      if (!f || !fs.existsSync(f.path)) return json(res, 404, { error: 'expired' });
-      const st = fs.statSync(f.path);
-      res.writeHead(200, {
-        'Content-Type': mimeOf(f.name),
-        'Content-Length': st.size,
-        'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(f.name),
-        'Cache-Control': 'no-store'
-      });
-      fs.createReadStream(f.path).pipe(res);
-      return;
-    }
-
-    // 静态资源
-    if (req.method === 'GET' || req.method === 'HEAD') {
-      let rel = u.pathname === '/' ? '/index.html' : u.pathname;
-      rel = decodeURIComponent(rel).replace(/\\/g, '/');
-      const file = path.resolve(PUBLIC_DIR, '.' + rel);
-      if (!file.startsWith(PUBLIC_DIR + path.sep)) return json(res, 403, { error: 'forbidden' });
-      if (!fs.existsSync(file) || !fs.statSync(file).isFile()) {
-        return json(res, 404, { error: 'not found' });
-      }
-      const st = fs.statSync(file);
-      const headers = {
-        'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
-        'Content-Length': st.size,
-        'Cache-Control': 'no-cache'
-      };
-      if (rel === '/sw.js') {
-        headers['Service-Worker-Allowed'] = '/';
-        headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
-      }
-      res.writeHead(200, headers);
-      if (req.method === 'HEAD') return res.end();
-      fs.createReadStream(file).pipe(res);
-      return;
-    }
-
-    json(res, 405, { error: 'method not allowed' });
-  } catch (e) {
-    if (!res.headersSent) json(res, 500, { error: e.message });
-    else res.end();
-  }
+app.post('/api/rename', async (c) => {
+  const body = (await readJson(c)) || {};
+  const client = clients.get(body.id);
+  if (!client) return json(c, 404, { error: 'offline' });
+  client.name = String(body.name || '').trim().slice(0, 40) || '未命名设备';
+  broadcast('peer-updated', { id: client.id, name: client.name });
+  return json(c, 200, { ok: true, name: client.name });
 });
 
-// ---------------------------------------------------------------- 清理与启动
+app.post('/api/accept', async (c) => {
+  const body = (await readJson(c, 64 * 1024)) || {};
+  const id = String(body.id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+  if (!id) return json(c, 400, { error: 'id required' });
+  const list = body.allow === '*' ? ['*'] : Array.isArray(body.allow) ? body.allow : [];
+  const set = normalizeAllow(list);
+  allowIn.set(id, set);
+  broadcast('peer-prefs', { id, allow: [...set] });
+  return json(c, 200, { ok: true, allow: [...set] });
+});
+
+app.post('/api/text', async (c) => {
+  const body = (await readJson(c, 64 * 1024)) || {};
+  const text = String(body.text == null ? '' : body.text).replace(/\r/g, '').slice(0, 8000).trim();
+  if (!text) return json(c, 400, { error: 'empty text' });
+  const from = String(body.from || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+  const fromName = String(body.fromName || '某台设备').trim().slice(0, 40) || '某台设备';
+  const payload = {
+    id: String(body.id || '').slice(0, 64),
+    text, from, fromName, time: Date.now()
+  };
+  const { ok: targets, declined } = pickTargets(String(body.to || '*'), from);
+  let sent = 0;
+  for (const tid of targets) if (sseSend(clients.get(tid), 'text-message', payload)) sent++;
+  return json(c, 200, { ok: true, sent, declined });
+});
+
+app.post('/api/signal', async (c) => {
+  const body = (await readJson(c)) || {};
+  const target = clients.get(body.to);
+  if (!target) return json(c, 404, { error: 'peer offline' });
+  if (!allowsIn(body.to, body.from)) return json(c, 403, { error: 'declined' });
+  const ip = realIpOf(c.env.incoming);
+  const data = body.data || {};
+  if (data.sdp && typeof data.sdp.sdp === 'string') {
+    data.sdp.sdp = withRealCandidates(data.sdp.sdp, ip);
+  }
+  let altCandidate = '';
+  if (data.t === 'ice' && data.c && typeof data.c.candidate === 'string') {
+    altCandidate = deLocalize(data.c.candidate, ip);
+  }
+  if (!sseSend(target, 'signal', { from: body.from, data })) {
+    return json(c, 502, { error: 'peer gone' });
+  }
+  if (altCandidate) {
+    sseSend(target, 'signal', { from: body.from, data: { t: 'ice', c: { ...data.c, candidate: altCandidate } } });
+  }
+  return json(c, 200, { ok: true, ip: ip || undefined });
+});
+
+/** 上传即落盘：原始 incoming 流直接写临时文件，完成再 SSE 通知下载 */
+function saveRelay(c) {
+  const incoming = c.env.incoming;
+  const q = c.req.query();
+  const name = (q.name || 'file.bin').slice(0, 300);
+  const to = q.to || '*';
+  const from = q.from || '';
+  const fromName = q.fromName || '某台设备';
+  const size = Number(q.size) || 0;
+  const { ok: accepted, declined } = pickTargets(to, from);
+  if (!accepted.length) {
+    incoming.resume(); // 提前拒绝也要消费请求体，避免连接挂住
+    return json(c, 403, { error: 'declined', declined });
+  }
+
+  return new Promise((resolve) => {
+    let fid;
+    do { fid = crypto.randomBytes(10).toString('hex'); } while (files.has(fid) || uploads.has(fid));
+    const dest = path.join(TMP_DIR, fid);
+    const ws = fs.createWriteStream(dest, { flags: 'wx' });
+    let settled = false;
+    let aborted = false;
+    let failed = false;
+
+    const fail = (reason) => {
+      if (settled) return;
+      settled = true;
+      aborted = true;
+      failed = true;
+      uploads.delete(fid);
+      try { ws.destroy(); } catch (_) { /* ignore */ }
+      try { fs.unlinkSync(dest); } catch (_) { /* ignore */ }
+      notifyClient(from, 'relay-abort', { fid, name, reason });
+      if (!incoming.readableEnded) incoming.resume();
+      if (!c.env.outgoing.destroyed) resolve(json(c, 500, { error: reason }));
+    };
+    const finish = () => {
+      if (settled || aborted) return;
+      settled = true;
+      uploads.delete(fid);
+      let got = 0;
+      try { got = fs.statSync(dest).size; }
+      catch (_) { settled = false; fail('disk'); return; }
+      if (size && got !== size) { settled = false; fail('incomplete'); return; }
+      files.set(fid, { name, path: dest, created: Date.now() });
+      const payload = { fid, name, size: got, from, fromName, url: '/api/relay/file/' + fid };
+      for (const tid of accepted) notifyClient(tid, 'relay-file', payload);
+      if (declined) notifyClient(from, 'relay-declined', { fid, name, by: '', byName: '' });
+      resolve(json(c, 200, { ok: true, fid, size: got }));
+    };
+
+    uploads.set(fid, { created: Date.now(), abort: () => fail('timeout') });
+    // 句柄尚未关闭时 unlink 可能失败（Windows），close 后再补一次
+    ws.once('close', () => {
+      if (!failed) return;
+      try { fs.unlinkSync(dest); } catch (_) { /* ignore */ }
+    });
+    ws.on('error', () => fail('disk'));
+    ws.on('finish', finish);
+    ws.on('drain', () => { if (incoming.isPaused()) incoming.resume(); });
+    incoming.on('data', (chunk) => {
+      if (settled || aborted) return;
+      if (!ws.write(chunk) && !incoming.isPaused()) incoming.pause();
+    });
+    incoming.on('aborted', () => fail('upload-aborted'));
+    incoming.on('error', () => fail('upload-error'));
+    incoming.on('close', () => { if (!incoming.readableEnded && !settled) fail('upload-aborted'); });
+    incoming.on('end', () => { if (!settled && !aborted) ws.end(); });
+  });
+}
+app.post('/api/relay/upload', saveRelay);
+
+/** 下载：保留 Content-Length / Type / Disposition，移动端可保存或系统分享 */
+function serveRelay(c) {
+  const fid = c.req.param('fid').replace(/[^a-zA-Z0-9]/g, '');
+  const f = files.get(fid);
+  if (!f || !fs.existsSync(f.path)) return json(c, 404, { error: 'expired' });
+  const st = fs.statSync(f.path);
+  const outgoing = c.env.outgoing;
+  outgoing.writeHead(200, {
+    'Content-Type': mimeOf(f.name),
+    'Content-Length': st.size,
+    'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(f.name),
+    'Cache-Control': 'no-store'
+  });
+  if (c.req.method === 'HEAD') outgoing.end();
+  else {
+    const rs = fs.createReadStream(f.path);
+    rs.on('error', () => { if (!outgoing.destroyed) outgoing.destroy(); });
+    rs.pipe(outgoing);
+  }
+  return RESPONSE_ALREADY_SENT;
+}
+app.get('/api/relay/file/:fid', serveRelay);
+app.on('HEAD', '/api/relay/file/:fid', serveRelay);
+
+// 静态资源：保留内嵌资源分支与 dist/src 回退，不用 serveStatic
+app.all('*', (c) => {
+  if (c.req.method !== 'GET' && c.req.method !== 'HEAD') {
+    return json(c, 405, { error: 'method not allowed' });
+  }
+  const outgoing = c.env.outgoing;
+  let rel = new URL(c.req.url).pathname;
+  if (rel === '/') rel = '/index.html';
+  rel = decodeURIComponent(rel).replace(/\\/g, '/');
+
+  const embedded = globalThis.__LAN_DROP_EMBEDDED__;
+  if (embedded && embedded.has(rel)) {
+    const a = embedded.get(rel);
+    const body = a.b64 ? Buffer.from(a.data, 'base64') : a.data;
+    const headers = {
+      'Content-Type': a.mime,
+      'Content-Length': typeof body === 'string' ? Buffer.byteLength(body) : body.length,
+      'Cache-Control': 'no-cache'
+    };
+    if (rel === '/sw.js') {
+      headers['Service-Worker-Allowed'] = '/';
+      headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
+    }
+    outgoing.writeHead(200, headers);
+    outgoing.end(c.req.method === 'HEAD' ? undefined : body);
+    return RESPONSE_ALREADY_SENT;
+  }
+
+  const file = path.resolve(SRC_DIR, '.' + rel);
+  if (!file.startsWith(SRC_DIR + path.sep)) return json(c, 403, { error: 'forbidden' });
+  if (!fs.existsSync(file) || !fs.statSync(file).isFile()) return json(c, 404, { error: 'not found' });
+  const st = fs.statSync(file);
+  const headers = {
+    'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
+    'Content-Length': st.size,
+    'Cache-Control': 'no-cache'
+  };
+  if (rel === '/sw.js') {
+    headers['Service-Worker-Allowed'] = '/';
+    headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
+  }
+  outgoing.writeHead(200, headers);
+  if (c.req.method === 'HEAD') outgoing.end();
+  else {
+    const rs = fs.createReadStream(file);
+    rs.on('error', () => { if (!outgoing.destroyed) outgoing.destroy(); });
+    rs.pipe(outgoing);
+  }
+  return RESPONSE_ALREADY_SENT;
+});
+
+app.onError((err, c) => {
+  if (c.env.outgoing.headersSent) return RESPONSE_ALREADY_SENT;
+  if (c.req.method !== 'GET' && c.req.method !== 'HEAD') c.env.incoming.resume();
+  return json(c, 500, { error: err.message });
+});
+
+// ---------------------------------------------------------------- 启动与清理
+const server = serve({
+  fetch: app.fetch,
+  port: PORT,
+  hostname: BIND,
+  autoCleanupIncoming: false // 原始 incoming 由本文件的中继逻辑自行管理
+});
+
 const gc = setInterval(() => {
   const now = Date.now();
   for (const [fid, f] of files) {
@@ -449,11 +532,14 @@ const gc = setInterval(() => {
       files.delete(fid);
     }
   }
-  for (const [fid, st] of streams) {
-    if (st.aborted || (st.eof && st.subs.size === 0 && st.buf.length === 0) || now - st.last > 180000) {
-      st.buf.length = 0;
-      streams.delete(fid);
-    }
+  for (const [fid, up] of uploads) {
+    if (now - up.created > UPLOAD_TIMEOUT) up.abort();
+  }
+  // 兜底清扫：任何未登记且已过期的半成品
+  for (const name of fs.readdirSync(TMP_DIR)) {
+    if (files.has(name) || uploads.has(name)) continue;
+    const p = path.join(TMP_DIR, name);
+    try { if (now - fs.statSync(p).mtimeMs > FILE_TTL) fs.unlinkSync(p); } catch (_) { /* ignore */ }
   }
 }, 60000);
 gc.unref();
@@ -462,32 +548,31 @@ function shutdown() {
   for (const c of clients.values()) {
     try { c.res.end(); } catch (_) { /* ignore */ }
   }
+  for (const up of uploads.values()) up.abort();
   try { fs.rmSync(TMP_DIR, { recursive: true, force: true }); } catch (_) { /* ignore */ }
   process.exit(0);
 }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 
-// 启动后自动打开本机地址（NO_OPEN=1 可关闭，适配无头服务器）
 function openBrowser(url) {
   if (process.env.NO_OPEN === '1') return;
-  const platform = process.platform;
   let cmd, args;
-  if (platform === 'darwin') { cmd = 'open'; args = [url]; }
-  else if (platform === 'win32') { cmd = 'cmd'; args = ['/c', 'start', '""', url]; }
+  if (process.platform === 'darwin') { cmd = 'open'; args = [url]; }
+  else if (process.platform === 'win32') { cmd = 'cmd'; args = ['/c', 'start', '""', url]; }
   else { cmd = 'xdg-open'; args = [url]; }
   try {
     const child = spawn(cmd, args, { stdio: 'ignore', detached: true });
-    child.on('error', () => {}); // 无图形环境时静默失败，不影响服务
+    child.on('error', () => {});
     child.unref();
-  } catch (_) { /* 忽略：自动打开失败不影响服务运行 */ }
+  } catch (_) { /* 无图形环境时静默失败 */ }
 }
 
-server.listen(PORT, BIND, () => {
+server.on('listening', () => {
   const addrs = lanAddresses();
   const line = '='.repeat(58);
   console.log('\n' + line);
-  console.log('  LAN Drop  局域网文件互传  |  无需联网 / 零依赖');
+  console.log('  LAN Drop  局域网文件互传  |  Hono + 少量运行时依赖');
   console.log(line);
   console.log('  本机预览:  http://127.0.0.1:' + PORT);
   if (addrs.length === 0) {
@@ -497,7 +582,7 @@ server.listen(PORT, BIND, () => {
     for (const a of addrs) console.log('    ' + a.url.padEnd(30) + ' [' + a.iface + ']');
   }
   console.log(line);
-  console.log('  文件优先 P2P 直传，不经服务器；连不上时自动走中继');
+  console.log('  文件优先 P2P 直传；连不上时上传服务器，落盘后通知对端下载');
   console.log('  Ctrl+C 退出\n');
   openBrowser('http://127.0.0.1:' + PORT);
 });

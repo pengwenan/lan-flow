@@ -1,8 +1,10 @@
 # LAN Drop
 
-局域网多终端文件互传工具。零第三方运行时依赖，纯 Node 内置模块 + 浏览器原生 API，完全离线可用。文件优先走 WebRTC P2P 直连（不经服务器），连不上时自动降级到 HTTP 中继。
+局域网多终端文件互传工具。Hono + 少量运行时依赖，浏览器原生 API，无需联网。文件优先走 WebRTC P2P 直连（不经服务器），连不上时自动降级为 HTTP 中继：上传即落盘，服务端通过 SSE `relay-file` 通知对端下载。
 
 ## 一键运行
+
+需要 Node.js **22.12.0 或更高版本**（Hono 5 要求；`@hono/node-server` 2.x 要求 20+）。
 
 ```bash
 npx lan-flow
@@ -22,17 +24,20 @@ PORT=9000 npx lan-flow
 NO_OPEN=1 npx lan-flow
 ```
 
+本版只保证 Node / npx 运行路径。
+
 ## 特性
 
-- 多设备互传，房间内自动发现，支持改名
-- WebRTC DataChannel 直传，速度快；不可达时自动 HTTP 中继兜底
+- 多设备互传，房间内自动发现，支持改名与接收白名单
+- WebRTC DataChannel 直传，速度快；不可达时自动走落盘中继
+- 中继进度表示“上传到服务器”，对方通过 `relay-file` 通知后下载，不假装实时送达
 - 桌面直接下载；移动端走系统分享 / 保存到「文件」
 - PWA：可安装到主屏幕，服务器关闭后仍可打开离线壳
 - 二维码扫码加入（离线手写 QR 生成）
 
 ## 开发
 
-源码在 `public/`，构建产物在 `dist/`。改源码后需重新构建：
+源码在 `src/`，构建产物在 `dist/`。改源码后需重新构建：
 
 ```bash
 npm install
@@ -40,7 +45,7 @@ npm run minify
 node server.js
 ```
 
-`server.js` 优先服务 `dist/`，不存在时回退 `public/`。
+`server.js` 优先服务 `dist/`，不存在时回退 `src/`。
 
 ## License
 

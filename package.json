@@ -1,7 +1,7 @@
 {
   "name": "lan-flow",
   "version": "1.0.0",
-  "description": "LAN Drop - 局域网多终端文件互传，零第三方运行时依赖，npx 即开即用",
+  "description": "LAN Drop - 局域网多终端文件互传，Hono + 少量运行时依赖，npx 即开即用",
   "bin": {
     "lan-flow": "server.js",
     "landrop": "server.js"
@@ -25,7 +25,14 @@
     "offline"
   ],
   "engines": {
-    "node": ">=18"
+    "node": ">=22.12.0"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "hono": "^5.0.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
 }
