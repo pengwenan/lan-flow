@@ -3,6 +3,8 @@ name: Build Windows package
 on:
   workflow_dispatch:
   push:
+    branches:
+      - develop
     tags:
       - 'v*'
 
