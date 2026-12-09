@@ -39,7 +39,7 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value $env:TINYJS_HOME -Encoding utf8
 
       - name: Build Windows package
-        run: npm run build:win:zip
+        run: npm run build:win
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4

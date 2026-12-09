@@ -51,7 +51,7 @@ jobs:
           porf --version
 
       - name: Build macOS package
-        run: npm run build:desktop
+        run: npm run build:mac
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
