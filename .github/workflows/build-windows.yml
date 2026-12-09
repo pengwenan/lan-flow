@@ -32,8 +32,11 @@ jobs:
       - name: Install TinyJS
         shell: pwsh
         run: |
-          irm https://tinyjs.app/install.ps1 | iex
-          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:LOCALAPPDATA 'tinyjs') -Encoding utf8
+          $env:TINYJS_HOME = Join-Path $env:LOCALAPPDATA 'tinyjs'
+          $installer = Join-Path $env:RUNNER_TEMP 'tinyjs-install.ps1'
+          Invoke-WebRequest -Uri https://tinyjs.app/install.ps1 -OutFile $installer -UseBasicParsing
+          & $installer
+          Add-Content -Path $env:GITHUB_PATH -Value $env:TINYJS_HOME -Encoding utf8
 
       - name: Build Windows package
         run: npm run build:win:zip
