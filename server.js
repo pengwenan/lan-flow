@@ -123,7 +123,7 @@ function short(list) {
 // Chromium 会把 host candidate 里的 IPv4 换成 <uuid>.local；用真实 IP 补一条候选。
 const IPV4 = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 
-/** 真实 IP 只认 socket，绝不信任 X-Forwarded-For */
+/** 优先用 socket 的真实 IP；绝不信任 X-Forwarded-For */
 function realIpOf(incoming) {
   let ip = (incoming.socket && incoming.socket.remoteAddress) || '';
   if (ip.startsWith('::ffff:')) ip = ip.slice(7);
@@ -182,6 +182,13 @@ const files = new Map();
 /** 上传中的 fid → 终止入口，所有失败路径都走这里的 abort */
 /** @type {Map<string, {created:number,abort:() => void}>} */
 const uploads = new Map();
+
+/** 新版分段中继：fid -> 内存缓冲与读取游标 */
+const streams = new Map();
+const MAX_SEG = 4 * 1024 * 1024;
+const STREAM_BUFFER_HIGH = 16 * 1024 * 1024;
+const STREAM_MAX = 192 * 1024 * 1024;
+const STREAM_TTL = 15 * 60 * 1000;
 
 // ---------------------------------------------------------------- SSE 工具（有界队列）
 function dropClient(client) {
@@ -345,7 +352,8 @@ app.post('/api/signal', async (c) => {
   const target = clients.get(body.to);
   if (!target) return json(c, 404, { error: 'peer offline' });
   if (!allowsIn(body.to, body.from)) return json(c, 403, { error: 'declined' });
-  const ip = realIpOf(c.env.incoming);
+  // 桌面页从 127.0.0.1 访问时 socket 看不到 LAN IP，回退到本机已发现的局域网地址
+  const ip = realIpOf(c.env.incoming) || (lanAddresses()[0] || {}).ip || '';
   const data = body.data || {};
   if (data.sdp && typeof data.sdp.sdp === 'string') {
     data.sdp.sdp = withRealCandidates(data.sdp.sdp, ip);
@@ -459,6 +467,134 @@ function serveRelay(c) {
 app.get('/api/relay/file/:fid', serveRelay);
 app.on('HEAD', '/api/relay/file/:fid', serveRelay);
 
+// ---------------------------------------------------------------- 新版分段中继
+// 前端按 1 MiB 一块调用 /api/relay/push，接收方按 offset 调 /api/relay/stream/<fid>。
+function cleanFid(value) {
+  return String(value || '').replace(/[^A-Za-z0-9]/g, '').slice(0, 64);
+}
+
+function streamEnd(st) {
+  return st.base + st.bytes;
+}
+
+function streamSlice(st, offset, max) {
+  const parts = [];
+  let left = max;
+  for (const part of st.chunks) {
+    const partEnd = part.from + part.data.length;
+    if (partEnd <= offset) continue;
+    const skip = offset > part.from ? offset - part.from : 0;
+    const take = Math.min(left, part.data.length - skip);
+    if (take > 0) {
+      parts.push(part.data.subarray(skip, skip + take));
+      left -= take;
+    }
+    if (left <= 0) break;
+  }
+  return Buffer.concat(parts);
+}
+
+function trimStream(st) {
+  if (!st.readers.size) return;
+  let min = Infinity;
+  for (const off of st.readers.values()) if (off < min) min = off;
+  if (!Number.isFinite(min) || min <= st.base) return;
+  let dropped = 0;
+  while (st.chunks.length && dropped + st.chunks[0].data.length <= min - st.base) {
+    dropped += st.chunks.shift().data.length;
+  }
+  st.bytes -= dropped;
+  st.base += dropped;
+}
+
+app.post('/api/relay/push', async (c) => {
+  const q = c.req.query();
+  const fid = cleanFid(q.fid);
+  if (!fid) return json(c, 400, { error: 'fid required' });
+  const offset = Math.max(0, Number(q.offset) || 0);
+  const chunk = Buffer.from(await c.req.arrayBuffer());
+
+  let st = streams.get(fid);
+  if (!st) {
+    if (offset > 0) return json(c, 410, { error: 'lost' });
+    const name = (q.name || 'file.bin').slice(0, 300);
+    const from = String(q.from || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+    const fromName = String(q.fromName || '某台设备').trim().slice(0, 40) || '某台设备';
+    const { ok: accepted, declined } = pickTargets(q.to || '*', from);
+    if (!accepted.length) {
+      const incoming = c.env.incoming;
+      if (incoming && typeof incoming.resume === 'function') incoming.resume();
+      return json(c, 403, { error: 'declined', declined });
+    }
+    st = {
+      fid, name, size: Number(q.size) || 0, from, fromName,
+      chunks: [], bytes: 0, base: 0, written: 0, eof: false,
+      created: Date.now(), last: Date.now(), readers: new Map()
+    };
+    streams.set(fid, st);
+    const payload = { fid, name, size: st.size, from, fromName, url: '/api/relay/stream/' + fid };
+    for (const tid of accepted) notifyClient(tid, 'relay-start', payload);
+    if (declined) notifyClient(from, 'relay-declined', { fid, name, by: '', byName: '' });
+  }
+
+  if (st.bytes > STREAM_BUFFER_HIGH) {
+    return json(c, 503, { ok: false, error: 'busy', end: st.written, written: st.written });
+  }
+
+  const end = streamEnd(st);
+  if (offset === end) {
+    if (chunk.length) {
+      st.chunks.push({ from: end, data: chunk });
+      st.bytes += chunk.length;
+      st.written += chunk.length;
+    }
+  } else if (offset + chunk.length > end) {
+    return json(c, 409, { error: 'gap', end: st.written, written: st.written });
+  }
+
+  st.last = Date.now();
+  if ((q.last || '') === '1') st.eof = true;
+  if (st.bytes > STREAM_MAX) {
+    streams.delete(fid);
+    return json(c, 500, { error: 'too large' });
+  }
+  return json(c, 200, { ok: true, fid, end: streamEnd(st), written: st.written, eof: st.eof });
+});
+
+app.get('/api/relay/stream/:fid', (c) => {
+  const fid = cleanFid(c.req.param('fid'));
+  const st = streams.get(fid);
+  if (!st) return json(c, 404, { error: 'expired' });
+  const offset = Math.max(0, Number(c.req.query('offset')) || 0);
+  if (offset < st.base) return json(c, 410, { error: 'expired' });
+  const rid = String(c.req.query('rid') || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'anon';
+  const end = streamEnd(st);
+  const from = Math.min(offset, end);
+  const body = streamSlice(st, from, MAX_SEG);
+  st.readers.set(rid, from + body.length);
+  st.last = Date.now();
+  trimStream(st);
+  return new Response(body, {
+    status: 200,
+    headers: {
+      'Content-Type': mimeOf(st.name),
+      'Cache-Control': 'no-store',
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Expose-Headers': 'X-Relay-Start,X-Relay-End,X-Relay-Eof,X-Relay-Size',
+      'X-Relay-Start': String(from),
+      'X-Relay-End': String(end),
+      'X-Relay-Eof': st.eof ? '1' : '0',
+      'X-Relay-Size': String(st.size || 0)
+    }
+  });
+});
+
+app.get('/api/relay/progress', (c) => {
+  const st = streams.get(cleanFid(c.req.query('fid')));
+  if (!st) return json(c, 200, { ok: false, written: 0, size: 0, eof: false });
+  return json(c, 200, { ok: true, written: st.written, size: st.size, eof: st.eof, end: streamEnd(st) });
+});
+
 // 静态资源：保留内嵌资源分支与 dist/src 回退，不用 serveStatic
 app.all('*', (c) => {
   if (c.req.method !== 'GET' && c.req.method !== 'HEAD') {
@@ -534,6 +670,9 @@ const gc = setInterval(() => {
   }
   for (const [fid, up] of uploads) {
     if (now - up.created > UPLOAD_TIMEOUT) up.abort();
+  }
+  for (const [fid, st] of streams) {
+    if (now - st.last > STREAM_TTL) streams.delete(fid);
   }
   // 兜底清扫：任何未登记且已过期的半成品
   for (const name of fs.readdirSync(TMP_DIR)) {

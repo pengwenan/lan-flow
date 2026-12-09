@@ -1,0 +1,13 @@
+{
+  "$schema": "https://tinyjs.app/schema/tinyjs.schema.json",
+  "name": "lan-drop",
+  "title": "LAN Drop",
+  "size": "1120x760",
+  "id": "com.pengwa.landrop",
+  "version": "1.0.1",
+  "minTinyjsVersion": "0.80.0",
+  "backend": "src/backend/main.js",
+  "frontend": { "dir": "src/frontend" },
+  "icon": "resources/dist/icons/icon-512.png",
+  "api": { "disable": ["*"], "enable": ["getPort"] }
+}

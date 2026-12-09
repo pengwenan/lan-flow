@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LAN Drop</title>
+<style>
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; align-items: center; justify-content: center;
+    font: 14px/1.6 -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif;
+    background: #f5f6f8; color: #222;
+  }
+  .card {
+    text-align: center; padding: 32px 44px; border-radius: 14px;
+    background: #fff; box-shadow: 0 6px 24px rgba(0, 0, 0, .06);
+  }
+  h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; letter-spacing: .5px; }
+  .sub { color: #6b7280; font-size: 13px; }
+  .bar { margin: 18px auto 0; width: 180px; height: 3px; border-radius: 3px; background: #e5e7eb; overflow: hidden; }
+  .bar i { display: block; width: 40%; height: 100%; background: #0e7c63; animation: slide 1.2s ease-in-out infinite; }
+  @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(350%); } }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>LAN Drop</h1>
+  <div class="sub" id="msg">正在启动本地服务…</div>
+  <div class="bar"><i></i></div>
+</div>
+<script>
+(async () => {
+  const msg = document.getElementById('msg');
+  // 引导页跑在 file://，通过 tinyjs 的私有 socket 拿实际端口，
+  // 不依赖 HTTP 服务是否已就绪，也彻底避开窗口先于服务启动的竞态。
+  for (let i = 0; i < 60; i++) {
+    try {
+      const r = await tiny.api.call('getPort');
+      if (r && r.ready && r.port) {
+        location.replace('http://127.0.0.1:' + r.port + '/');
+        return;
+      }
+    } catch (_) { /* backend 尚未就绪 */ }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  msg.textContent = '服务启动失败，请重启应用';
+})();
+</script>
+</body>
+</html>

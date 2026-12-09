@@ -13,7 +13,14 @@
     "README.md"
   ],
   "scripts": {
-    "minify": "node scripts/minify.js"
+    "minify": "node scripts/minify.js",
+    "sync:resources": "node scripts/sync-resources.js",
+    "build:sidecar": "porf server.js -o tinyjs-app/executables/macos/lan-drop-server && chmod +x tinyjs-app/executables/macos/lan-drop-server",
+    "build:sidecar:win": "pkg server.js --targets node18-win-x64 --compress --output tinyjs-app/executables/windows/lan-drop-server.exe",
+    "build:desktop": "npm run minify && npm run sync:resources && npm run build:sidecar && cd tinyjs-app && tinyjs build --dmg",
+    "build:win": "npm run minify && npm run sync:resources && npm run build:sidecar:win && cd tinyjs-app && tinyjs build",
+    "build:win:zip": "npm run minify && npm run sync:resources && npm run build:sidecar:win && cd tinyjs-app && tinyjs publish",
+    "build": "npm run build:desktop"
   },
   "keywords": [
     "lan",
@@ -33,6 +40,7 @@
     "hono": "^5.0.0"
   },
   "devDependencies": {
-    "esbuild": "^0.28.2"
+    "esbuild": "^0.28.2",
+    "pkg": "^5.8.1"
   }
 }

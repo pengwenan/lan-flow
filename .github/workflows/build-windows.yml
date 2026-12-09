@@ -1,0 +1,47 @@
+name: Build Windows package
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      TINYJS_HOME: '${{ runner.temp }}\tinyjs'
+      TINYJS_VERSION: v0.80.0
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Install TinyJS
+        shell: pwsh
+        run: |
+          irm https://tinyjs.app/install.ps1 | iex
+          Add-Content -Path $env:GITHUB_PATH -Value "$env:TINYJS_HOME" -Encoding utf8
+
+      - name: Build Windows package
+        run: npm run build:win:zip
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lan-drop-win
+          path: |
+            tinyjs-app/dist/publish/*.zip
+            tinyjs-app/dist/publish/manifest.json
+          if-no-files-found: error
