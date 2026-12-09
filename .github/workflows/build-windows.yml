@@ -32,7 +32,7 @@ jobs:
       - name: Install TinyJS
         shell: pwsh
         run: |
-          irm https://tinyjs.app/install.ps1 | iex
+          curl -fsSL https://tinyjs.app/install | sh
           Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:LOCALAPPDATA 'tinyjs') -Encoding utf8
 
       - name: Build Windows package
