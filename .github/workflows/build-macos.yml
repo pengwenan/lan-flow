@@ -1,0 +1,63 @@
+name: Build macOS package
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - develop
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      TINYJS_VERSION: v0.80.0
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Install TinyJS
+        shell: bash
+        run: |
+          curl -fsSL https://tinyjs.app/install -o "$RUNNER_TEMP/tinyjs-install.sh"
+          sh "$RUNNER_TEMP/tinyjs-install.sh"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install Porffor
+        shell: bash
+        run: |
+          curl -fsSL https://porffor.dev/install.sh -o "$RUNNER_TEMP/porffor-install.sh"
+          sh "$RUNNER_TEMP/porffor-install.sh"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Verify toolchain
+        shell: bash
+        run: |
+          tinyjs version
+          porf --version
+
+      - name: Build macOS package
+        run: npm run build:desktop
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lan-drop-macos
+          path: |
+            tinyjs-app/dist/*.dmg
+            tinyjs-app/dist/*.app
+          if-no-files-found: error
