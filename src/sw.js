@@ -1,10 +1,10 @@
 'use strict';
 /**
- * LAN Drop Service Worker
+ * LAN Flow Service Worker
  * 只缓存页面外壳与静态资源；所有 /api/* （SSE 房间、信令、文件中继）一律直连网络，绝不缓存。
  * 策略：network-first —— 服务器在线时永远拿最新代码，服务器不可达时回退离线缓存。
  */
-const CACHE = 'landrop-shell-v1';
+const CACHE = 'lan-flow-shell-v1';
 const STATIC = [
   '/',
   '/index.html',

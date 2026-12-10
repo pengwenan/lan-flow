@@ -1,9 +1,9 @@
 {
   "$schema": "https://tinyjs.app/schema/tinyjs.schema.json",
-  "name": "lan-drop",
-  "title": "LAN Drop",
+  "name": "lan-flow",
+  "title": "LAN Flow",
   "size": "1120x760",
-  "id": "com.pengwa.landrop",
+  "id": "com.pengwa.lan-flow",
   "version": "1.0.1",
   "minTinyjsVersion": "0.80.0",
   "backend": "src/backend/main.js",

@@ -13,14 +13,14 @@ const steps = {
   mac: [
     ['node', ['scripts/minify.js']],
     ['node', ['scripts/sync-resources.js']],
-    ['porf', ['server.js', '-o', 'tinyjs-app/executables/macos/lan-drop-server']],
-    ['chmod', ['+x', 'tinyjs-app/executables/macos/lan-drop-server']],
+    ['porf', ['server.js', '-o', 'tinyjs-app/executables/macos/lan-flow-server']],
+    ['chmod', ['+x', 'tinyjs-app/executables/macos/lan-flow-server']],
     ['tinyjs', ['build', '--dmg'], 'tinyjs-app']
   ],
   win: [
     ['node', ['scripts/minify.js']],
     ['node', ['scripts/sync-resources.js']],
-    ['pkg', ['server.js', '--targets', 'node18-win-x64', '--compress', '--output', 'tinyjs-app/executables/windows/lan-drop-server.exe']],
+    ['pkg', ['server.js', '--targets', 'node18-win-x64', '--compress', '--output', 'tinyjs-app/executables/windows/lan-flow-server.exe']],
     ['tinyjs', ['publish'], 'tinyjs-app']
   ]
 };
@@ -31,6 +31,8 @@ if (!steps[target]) {
 }
 
 if (!dryRun) {
+  fs.rmSync(path.join(ROOT, 'tinyjs-app/executables/macos'), { recursive: true, force: true });
+  fs.rmSync(path.join(ROOT, 'tinyjs-app/executables/windows'), { recursive: true, force: true });
   fs.mkdirSync(path.join(ROOT, 'tinyjs-app/executables/macos'), { recursive: true });
   fs.mkdirSync(path.join(ROOT, 'tinyjs-app/executables/windows'), { recursive: true });
 }

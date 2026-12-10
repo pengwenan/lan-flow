@@ -1,5 +1,5 @@
 #!/bin/zsh
-# 双击即可启动 LAN Drop（macOS）
+# 双击即可启动 LAN Flow（macOS）
 cd "$(dirname "$0")" || exit 1
 
 if ! command -v node >/dev/null 2>&1; then

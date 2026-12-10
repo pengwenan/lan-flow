@@ -1,19 +1,19 @@
-// TinyJS backend: start the built LAN Drop server from executables/.
+// TinyJS backend: start the built LAN Flow server from executables/.
 // The front-end only needs getPort; all HTTP/SSE/WebRTC work is in the binary.
 
-const PORT = Number(tjs.env.LAN_DROP_PORT) || 8787;
+const PORT = Number(tjs.env.LAN_FLOW_PORT) || 8787;
 let child = null;
 
 export async function init(app) {
   const paths = await app.paths();
   if (!paths.executables) return;
 
-  const exeName = 'lan-drop-server' + (tjs.env.OS === 'Windows_NT' ? '.exe' : '');
+  const exeName = 'lan-flow-server' + (tjs.env.OS === 'Windows_NT' ? '.exe' : '');
   const spawnEnv = {
     ...tjs.env,
     PORT: String(PORT),
     NO_OPEN: '1',
-    LAN_DROP_ROOT: paths.resources
+    LAN_FLOW_ROOT: paths.resources
   };
 
   const spawn = typeof app.spawnHidden === 'function'

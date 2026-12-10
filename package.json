@@ -1,10 +1,9 @@
 {
   "name": "lan-flow",
   "version": "1.0.1",
-  "description": "LAN Drop - 局域网多终端文件互传，Hono + 少量运行时依赖，npx 即开即用",
+  "description": "LAN Flow - 局域网多终端文件互传，Hono + 少量运行时依赖，npx 即开即用",
   "bin": {
-    "lan-flow": "server.js",
-    "landrop": "server.js"
+    "lan-flow": "server.js"
   },
   "main": "server.js",
   "files": [

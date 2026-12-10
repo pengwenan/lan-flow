@@ -44,7 +44,7 @@ jobs:
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: lan-drop-win
+          name: lan-flow-win
           path: |
             tinyjs-app/dist/publish/*.zip
             tinyjs-app/dist/publish/manifest.json

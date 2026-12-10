@@ -1,6 +1,6 @@
 'use strict';
 
-/* LAN Drop 前端：房间 / WebRTC 直传 / HTTP 中继兜底 / 界面 */
+/* LAN Flow 前端：房间 / WebRTC 直传 / HTTP 中继兜底 / 界面 */
 
 const CHUNK = 64 * 1024; // DataChannel 单条消息上限，不能按文件大小放大
 const P2P_TIMEOUT = 8000;
@@ -39,14 +39,14 @@ const randomId = () => (crypto.randomUUID ? crypto.randomUUID().replace(/-/g, ''
 // 我在本轮会话里主动取消勾选的设备：只记"排除项"，刷新后依然保持屏蔽
 const blockedFromStore = (() => {
   try {
-    const v = JSON.parse(sessionStorage.getItem('landrop.blocked') || '[]');
+    const v = JSON.parse(sessionStorage.getItem('lan-flow.blocked') || '[]');
     return Array.isArray(v) ? v : [];
   } catch (_) { return []; }
 })();
 
 const S = {
-  id: sessionStorage.getItem('landrop.id') || randomId(),
-  name: localStorage.getItem('landrop.name') || defaultName(),
+  id: sessionStorage.getItem('lan-flow.id') || randomId(),
+  name: localStorage.getItem('lan-flow.name') || defaultName(),
   addresses: [],
   qrIndex: 0,
   peers: new Map(),
@@ -64,13 +64,13 @@ const S = {
   queue: [],
   qseq: 0,
   sending: false,
-  autoDownload: localStorage.getItem('landrop.auto') !== '0'
+  autoDownload: localStorage.getItem('lan-flow.auto') !== '0'
 };
-sessionStorage.setItem('landrop.id', S.id);
+sessionStorage.setItem('lan-flow.id', S.id);
 // 首次生成的默认名也要落地：否则每次刷新都会换一个新随机名，
 // 别的设备看到的就是"他一刷新名字就变了"。
 try {
-  if (!localStorage.getItem('landrop.name')) localStorage.setItem('landrop.name', S.name);
+  if (!localStorage.getItem('lan-flow.name')) localStorage.setItem('lan-flow.name', S.name);
 } catch (_) { /* 隐私模式下不可写，忽略 */ }
 
 function defaultName() {
@@ -152,7 +152,7 @@ function connect() {
   es.addEventListener('hello', (e) => {
     const d = JSON.parse(e.data);
     S.id = d.id;
-    sessionStorage.setItem('landrop.id', S.id);
+    sessionStorage.setItem('lan-flow.id', S.id);
     S.name = d.name;
     S.addresses = d.addresses || [];
     acceptKey = ''; // 新会话：白名单需要重新上报（服务端可能重启过）
@@ -352,7 +352,7 @@ function syncSelection() {
 }
 
 function saveBlocked() {
-  try { sessionStorage.setItem('landrop.blocked', JSON.stringify([...S.blocked])); } catch (_) { /* ignore */ }
+  try { sessionStorage.setItem('lan-flow.blocked', JSON.stringify([...S.blocked])); } catch (_) { /* ignore */ }
 }
 
 // 对方是否允许我发给他
@@ -470,7 +470,7 @@ function signal(to, data) {
 function newPC(p, initiator) {
   const pc = new RTCPeerConnection({ iceServers: [], iceCandidatePoolSize: 0 });
   p.pc = pc;
-  if (initiator) bindDC(p, pc.createDataChannel('landrop', { ordered: true }));
+  if (initiator) bindDC(p, pc.createDataChannel('lan-flow', { ordered: true }));
   pc.ondatachannel = (e) => bindDC(p, e.channel);
   pc.onicecandidate = (e) => {
     if (e.candidate) signal(p.id, { t: 'ice', c: e.candidate.toJSON() });
@@ -1326,7 +1326,7 @@ async function sendP2P(file, p, rec) {
     if (p.progs) p.progs.delete(fid);
     try { dcSafeSend(dc, JSON.stringify({ t: 'abort', fid })); } catch (_) { /* ignore */ }
     rec.p2pWhy = why || '直连中断'; // 中继成功后仍保留真实原因，方便排查
-    console.warn('[LAN Drop] P2P 降级中继：', rec.p2pWhy);
+    console.warn('[LAN Flow] P2P 降级中继：', rec.p2pWhy);
     rec.state = 'retry'; rec.sent = 0; rec.via = 'relay'; rec.toName = p.name;
     // 把直连失败的真实原因留在任务上，别再只显示笼统的"网络中断"
     rec.note = (why || '直连中断') + ' → 改走中继';
@@ -1481,22 +1481,22 @@ const inNeutralinoShell = window.parent !== window;
 
 function pickFiles() {
   if (inNeutralinoShell) {
-    window.parent.postMessage({ type: 'landrop:pick-files' }, '*');
+    window.parent.postMessage({ type: 'lan-flow:pick-files' }, '*');
   } else {
     fileInput.click();
   }
 }
 
 if (inNeutralinoShell) {
-  window.parent.postMessage({ type: 'landrop:ping' }, '*');
+  window.parent.postMessage({ type: 'lan-flow:ping' }, '*');
   window.addEventListener('message', (e) => {
     const d = e.data;
     if (!d) return;
-    if (d.type === 'landrop:pick-error') {
+    if (d.type === 'lan-flow:pick-error') {
       toast('选择文件失败：' + d.message, 'warn');
       return;
     }
-    if (d.type !== 'landrop:picked-files') return;
+    if (d.type !== 'lan-flow:picked-files') return;
     const files = (d.files || []).map((f) => new File([f.buffer], f.name || 'file'));
     if (files.length) enqueue(files);
   });
@@ -1538,7 +1538,7 @@ $('#myName').addEventListener('input', (e) => {
   clearTimeout(nameTimer);
   nameTimer = setTimeout(() => {
     S.name = v || '未命名设备';
-    localStorage.setItem('landrop.name', S.name);
+    localStorage.setItem('lan-flow.name', S.name);
     fetch('/api/rename', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: S.id, name: S.name })
@@ -1548,7 +1548,7 @@ $('#myName').addEventListener('input', (e) => {
 
 $('#autoDl').addEventListener('change', (e) => {
   S.autoDownload = e.target.checked;
-  localStorage.setItem('landrop.auto', e.target.checked ? '1' : '0');
+  localStorage.setItem('lan-flow.auto', e.target.checked ? '1' : '0');
 });
 
 $('#clearDone').addEventListener('click', () => {

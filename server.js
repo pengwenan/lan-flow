@@ -2,7 +2,7 @@
 'use strict';
 
 /**
- * LAN Drop - 局域网多终端文件互传
+ * LAN Flow - 局域网多终端文件互传
  * Hono 只做路由 / JSON；SSE 与文件中继直接操作 Node 原始请求响应。
  * 文件正文优先走 WebRTC DataChannel；直连失败时上传即落盘，通知对端下载。
  */
@@ -20,11 +20,11 @@ const { RESPONSE_ALREADY_SENT } = require('@hono/node-server/utils/response');
 // ---------------------------------------------------------------- 常量
 const PORT = Number(process.env.PORT) || 8787;
 const BIND = process.env.BIND || '0.0.0.0';
-// LAN_DROP_ROOT：二进制打包时把静态资源根指到二进制所在目录
-const ROOT_DIR = process.env.LAN_DROP_ROOT || __dirname;
+// LAN_FLOW_ROOT：二进制打包时把静态资源根指到二进制所在目录
+const ROOT_DIR = process.env.LAN_FLOW_ROOT || __dirname;
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 const SRC_DIR = fs.existsSync(DIST_DIR) ? DIST_DIR : path.join(ROOT_DIR, 'src');
-const TMP_DIR = path.join(os.tmpdir(), 'lan-drop-' + process.pid);
+const TMP_DIR = path.join(os.tmpdir(), 'lan-flow-' + process.pid);
 const FILE_TTL = 15 * 60 * 1000;
 const HEARTBEAT = 20000;
 // 单个 SSE 客户端的排队上限；慢客户端超限直接断开，让前端重连
@@ -605,7 +605,7 @@ app.all('*', (c) => {
   if (rel === '/') rel = '/index.html';
   rel = decodeURIComponent(rel).replace(/\\/g, '/');
 
-  const embedded = globalThis.__LAN_DROP_EMBEDDED__;
+  const embedded = globalThis.__LAN_FLOW_EMBEDDED__;
   if (embedded && embedded.has(rel)) {
     const a = embedded.get(rel);
     const body = a.b64 ? Buffer.from(a.data, 'base64') : a.data;
@@ -711,7 +711,7 @@ server.on('listening', () => {
   const addrs = lanAddresses();
   const line = '='.repeat(58);
   console.log('\n' + line);
-  console.log('  LAN Drop  局域网文件互传  |  Hono + 少量运行时依赖');
+  console.log('  LAN Flow  局域网文件互传  |  Hono + 少量运行时依赖');
   console.log(line);
   console.log('  本机预览:  http://127.0.0.1:' + PORT);
   if (addrs.length === 0) {
@@ -727,7 +727,7 @@ server.on('listening', () => {
 });
 
 server.on('clientError', (err, socket) => {
-  if (process.env.LANDROP_DEBUG) console.error('[clientError]', err.message);
+  if (process.env.LAN_FLOW_DEBUG) console.error('[clientError]', err.message);
   if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
 });
 

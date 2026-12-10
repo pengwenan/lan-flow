@@ -1,4 +1,4 @@
-# LAN Drop
+# LAN Flow
 
 局域网多终端文件互传工具。Hono + 少量运行时依赖，浏览器原生 API，无需联网。文件优先走 WebRTC P2P 直连（不经服务器），连不上时自动降级为 HTTP 中继：上传即落盘，服务端通过 SSE `relay-file` 通知对端下载。
 

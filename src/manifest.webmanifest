@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "LAN Drop 局域网快传",
-  "short_name": "LAN Drop",
+  "name": "LAN Flow 局域网快传",
+  "short_name": "LAN Flow",
   "description": "局域网内多终端互传文件，无需联网、不经过第三方服务器",
   "lang": "zh-CN",
   "start_url": "/",
