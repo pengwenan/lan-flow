@@ -24,7 +24,48 @@ PORT=9000 npx lan-flow
 NO_OPEN=1 npx lan-flow
 ```
 
-本版只保证 Node / npx 运行路径。
+上面的命令是 Node / npx 运行路径；桌面端不需要目标机器安装 Node。
+
+## 桌面端
+
+桌面端在 `tinyjs-app/`。它用一个 TinyJS 窗口承载本地页面，并内置 `lan-flow-server` sidecar：启动时窗口只通过 TinyJS `getPort` 询问本机端口，HTTP API、SSE 信令、静态资源和中继都交给 sidecar。文件仍然优先走 WebRTC P2P 直传，直连失败时才使用 HTTP 中继。
+
+### 安装
+
+macOS：
+
+1. 下载 `lan-flow-1.0.1.dmg`
+2. 双击打开，把 `LAN Flow.app` 拖到「应用程序」
+3. 首次打开如被 Gatekeeper 拦截，在 Finder 中右键 → 打开
+
+当前 macOS 构建运行在 Apple Silicon（arm64）。如需 Intel 或双架构，可改用 `tinyjs build --arch x86_64` 或 `tinyjs build --universal`。
+
+Windows：
+
+1. 下载并解压 `lan-flow-1.0.1-win.zip`
+2. 运行解压目录里的 `LAN Flow.exe`
+
+Windows 包中的 sidecar 由 `pkg` 编译为 `lan-flow-server.exe`，不需要额外安装 Node。
+
+### 本地构建
+
+```bash
+npm install
+npm run build:mac   # 在 macOS 上执行
+npm run build:win   # 在 Windows 上执行
+```
+
+两个命令都需要对应平台：`build:mac` 产出 `.app`/`.dmg`，`build:win` 产出 Windows zip。macOS 构建还需要 TinyJS 0.80+ 和 Porffor；Windows 构建使用项目内的 `pkg` 依赖。构建脚本在 `scripts/build.js`，CI 工作流在：
+
+- `.github/workflows/build-macos.yml`
+- `.github/workflows/build-windows.yml`
+
+产物位置：
+
+- macOS：`tinyjs-app/dist/LAN Flow.app`、`tinyjs-app/dist/lan-flow-1.0.1.dmg`
+- Windows：`tinyjs-app/dist/publish/lan-flow-1.0.1-win.zip`、`manifest.json`
+
+GitHub Actions 会把它们分别上传为 `lan-flow-macos` 和 `lan-flow-win` artifact。
 
 ## 特性
 
