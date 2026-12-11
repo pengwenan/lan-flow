@@ -2,9 +2,8 @@
 'use strict';
 
 // 把 src/ 打包到 dist/：
-//   1. 整目录复制（html / 图标 / manifest / sw / js / css）
+//   1. 整目录复制（html / 图标 / js / css）
 //   2. 在 dist 内原地压缩 JS / CSS，保持原文件名（引用路径无需改动）
-//   3. sw.js 原样保留（注册路径写死 /sw.js，且需保留其缓存语义）
 
 const esbuild = require('esbuild');
 const fs = require('node:fs');
@@ -15,7 +14,6 @@ const SRC = path.join(ROOT, 'src');
 const DIST = path.join(ROOT, 'dist');
 
 const MINIFY_EXT = new Set(['.js', '.css']);
-const SKIP = new Set(['sw.js']);
 
 function copyDir(src, dest) {
   fs.mkdirSync(dest, { recursive: true });
@@ -31,10 +29,8 @@ async function main() {
   fs.rmSync(DIST, { recursive: true, force: true });
   copyDir(SRC, DIST);
 
-  const files = fs.readdirSync(DIST).filter((f) => {
-    const ext = path.extname(f).toLowerCase();
-    return MINIFY_EXT.has(ext) && !SKIP.has(f);
-  });
+  const files = fs.readdirSync(DIST)
+    .filter((f) => MINIFY_EXT.has(path.extname(f).toLowerCase()));
 
   let saved = 0;
   for (const f of files) {

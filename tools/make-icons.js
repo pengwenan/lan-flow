@@ -1,6 +1,6 @@
 'use strict';
 /**
- * 生成 PWA 图标（纯 Node 内置模块，无第三方图像库，完全离线）。
+ * 生成应用图标（纯 Node 内置模块，无第三方图像库，完全离线）。
  * 运行：node tools/make-icons.js
  */
 const fs = require('node:fs');
@@ -124,11 +124,6 @@ function build(size, { rounded, scale, shiftX, shiftY }) {
   return px;
 }
 
-console.log('生成 PWA 图标：');
-writePNG('icon-192.png', 192, build(192, { rounded: true, scale: 1, shiftX: 0, shiftY: 0 }));
+console.log('生成应用图标：');
 writePNG('icon-512.png', 512, build(512, { rounded: true, scale: 1, shiftX: 0, shiftY: 0 }));
-// maskable：背景铺满，图形收进中心安全区
-writePNG('icon-maskable-512.png', 512, build(512, { rounded: false, scale: 0.62, shiftX: 0.19, shiftY: 0.19 }));
-// iOS 自己裁圆角，背景满铺
-writePNG('apple-touch-icon.png', 180, build(180, { rounded: false, scale: 0.9, shiftX: 0.05, shiftY: 0.05 }));
 console.log('完成：' + OUT);

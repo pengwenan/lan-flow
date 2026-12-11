@@ -146,7 +146,7 @@ function connect() {
 
   es.onerror = () => {
     S.online = false;
-    setStatus(false, navigator.onLine === false ? '离线 · 缓存页面' : '重连中…');
+    setStatus(false, navigator.onLine === false ? '离线' : '重连中…');
   };
 
   es.addEventListener('hello', (e) => {
@@ -1561,71 +1561,20 @@ $('#clearDone').addEventListener('click', () => {
   $('#emptyTasks').style.display = S.outbound.length ? 'none' : '';
 });
 
-// ---------------------------------------------------------------- PWA
-let installPrompt = null;
-const inStandalone = () =>
-  (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
-  navigator.standalone === true;
-
-function setupPwa() {
-  const hint = $('#installHint');
-  if (inStandalone()) {
-    hint.textContent = '已以应用模式运行，离线也能打开页面。';
-    return;
-  }
-  const iOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
-  if (!window.isSecureContext) {
-    hint.textContent = iOS
-      ? '当前地址不是安全上下文；iPhone 可用 Safari「分享 → 添加到主屏幕」全屏打开。'
-      : '当前地址不能安装应用。本机改用 http://localhost:' + location.port + ' 打开即可安装，无需 HTTPS 或证书。';
-    return;
-  }
-  if (iOS) {
-    hint.textContent = 'iPhone / iPad：点 Safari 分享按钮 →「添加到主屏幕」，即可全屏打开。';
-    return;
-  }
-  hint.textContent = '可安装为独立应用：全屏窗口、桌面图标，离线也能打开页面。';
-}
-
-window.addEventListener('beforeinstallprompt', (e) => {
-  e.preventDefault();
-  installPrompt = e;
-  $('#installBtn').hidden = false;
-});
-
-$('#installBtn').addEventListener('click', async () => {
-  if (!installPrompt) return;
-  installPrompt.prompt();
-  const choice = await installPrompt.userChoice.catch(() => ({ outcome: 'dismissed' }));
-  installPrompt = null;
-  $('#installBtn').hidden = true;
-  toast(choice.outcome === 'accepted' ? '正在安装…' : '已取消安装', choice.outcome === 'accepted' ? 'good' : '');
-});
-
-window.addEventListener('appinstalled', () => {
-  installPrompt = null;
-  $('#installBtn').hidden = true;
-  $('#installHint').textContent = '已安装，可从桌面或启动台打开。';
-  toast('已安装到本机', 'good');
-});
-
-// localhost / 127.0.0.1 属于安全上下文，Service Worker 无需 HTTPS 即可注册
-if ('serviceWorker' in navigator && window.isSecureContext) {
-  navigator.serviceWorker.register('/sw.js').then((reg) => {
-    reg.addEventListener('updatefound', () => {
-      const sw = reg.installing;
-      if (!sw) return;
-      sw.addEventListener('statechange', () => {
-        if (sw.state === 'installed' && navigator.serviceWorker.controller) {
-          toast('页面已更新，刷新后生效', 'good');
-        }
-      });
-    });
-  }).catch(() => { /* 不支持时忽略，页面照常可用 */ });
-}
-
 // ---------------------------------------------------------------- 启动
-setupPwa();
+// 旧版曾注册 Service Worker，这里做一次性清理，避免其缓存继续接管页面
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.getRegistrations()
+    .then((regs) => regs.forEach((r) => r.unregister()))
+    .catch(() => {});
+}
+if (window.caches) {
+  caches.keys()
+    .then((keys) => Promise.all(
+      keys.filter((k) => k.startsWith('lan-flow-shell-')).map((k) => caches.delete(k))
+    ))
+    .catch(() => {});
+}
 $('#myName').value = S.name;
 $('#autoDl').checked = S.autoDownload;
 renderPeers();

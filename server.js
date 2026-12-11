@@ -45,7 +45,6 @@ const MIME = {
   '.webp': 'image/webp',
   '.ico': 'image/x-icon',
   '.json': 'application/json; charset=utf-8',
-  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.txt': 'text/plain; charset=utf-8',
   '.pdf': 'application/pdf',
   '.zip': 'application/zip',
@@ -614,10 +613,6 @@ app.all('*', (c) => {
       'Content-Length': typeof body === 'string' ? Buffer.byteLength(body) : body.length,
       'Cache-Control': 'no-cache'
     };
-    if (rel === '/sw.js') {
-      headers['Service-Worker-Allowed'] = '/';
-      headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
-    }
     outgoing.writeHead(200, headers);
     outgoing.end(c.req.method === 'HEAD' ? undefined : body);
     return RESPONSE_ALREADY_SENT;
@@ -632,10 +627,6 @@ app.all('*', (c) => {
     'Content-Length': st.size,
     'Cache-Control': 'no-cache'
   };
-  if (rel === '/sw.js') {
-    headers['Service-Worker-Allowed'] = '/';
-    headers['Cache-Control'] = 'no-cache, no-store, must-revalidate';
-  }
   outgoing.writeHead(200, headers);
   if (c.req.method === 'HEAD') outgoing.end();
   else {
