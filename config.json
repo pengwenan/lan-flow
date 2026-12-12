@@ -1,0 +1,7 @@
+{
+  "upload": {
+    "chunkSizeMB": 4,
+    "chunkThresholdMB": 16,
+    "chunkRetries": 6
+  }
+}

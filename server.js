@@ -4,7 +4,7 @@
 /**
  * LAN Flow - 局域网多终端文件互传
  * Hono 只做路由 / JSON；SSE 与文件中继直接操作 Node 原始请求响应。
- * 文件正文优先走 WebRTC DataChannel；直连失败时上传即落盘，通知对端下载。
+ * 文件正文经 HTTP 中继上传落盘，再由 SSE 通知对端下载。
  */
 
 const http = require('node:http');
@@ -30,6 +30,35 @@ const HEARTBEAT = 20000;
 // 单个 SSE 客户端的排队上限；慢客户端超限直接断开，让前端重连
 const SSE_QUEUE_LIMIT = 512 * 1024;
 const UPLOAD_TIMEOUT = 10 * 60 * 1000;
+
+// 上传分片配置：改 config.json 后无需重启，下一次上传 / 页面刷新即生效
+const CONFIG_FILE = path.join(ROOT_DIR, 'config.json');
+const DEFAULT_UPLOAD_CONFIG = {
+  chunkSize: 16 * 1024 * 1024,
+  chunkThreshold: 16 * 1024 * 1024,
+  chunkRetries: 6
+};
+let uploadConfigCache = { mtime: -1, value: DEFAULT_UPLOAD_CONFIG };
+function uploadConfig() {
+  let mtime = 0;
+  try { mtime = fs.statSync(CONFIG_FILE).mtimeMs; } catch (_) { /* 没配置文件就用默认值 */ }
+  if (uploadConfigCache.value && mtime === uploadConfigCache.mtime) return uploadConfigCache.value;
+  const cfg = { ...DEFAULT_UPLOAD_CONFIG };
+  const number = (v, def, min, max) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= min ? Math.min(max, Math.round(n)) : def;
+  };
+  try {
+    const u = (JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')) || {}).upload || {};
+    cfg.chunkSize = number(u.chunkSizeMB, 16, 1, 256) * 1024 * 1024;
+    cfg.chunkThreshold = number(u.chunkThresholdMB, 16, 1, 4096) * 1024 * 1024;
+    cfg.chunkRetries = number(u.chunkRetries, 6, 0, 10);
+  } catch (e) {
+    if (e.code !== 'ENOENT') console.warn('[config] config.json 无效，使用默认值：' + e.message);
+  }
+  uploadConfigCache = { mtime, value: cfg };
+  return cfg;
+}
 
 fs.mkdirSync(TMP_DIR, { recursive: true });
 
@@ -118,41 +147,6 @@ function short(list) {
   return list.map((c) => ({ id: c.id, name: c.name, joinedAt: c.joinedAt, allow: allowOf(c.id) }));
 }
 
-// ---------------------------------------------------------------- mDNS 候选修复
-// Chromium 会把 host candidate 里的 IPv4 换成 <uuid>.local；用真实 IP 补一条候选。
-const IPV4 = /^\d{1,3}(?:\.\d{1,3}){3}$/;
-
-/** 优先用 socket 的真实 IP；绝不信任 X-Forwarded-For */
-function realIpOf(incoming) {
-  let ip = (incoming.socket && incoming.socket.remoteAddress) || '';
-  if (ip.startsWith('::ffff:')) ip = ip.slice(7);
-  if (!IPV4.test(ip)) return '';
-  if (ip.startsWith('127.') || ip.startsWith('169.254.') || ip === '0.0.0.0') return '';
-  return ip;
-}
-
-/** 把 candidate 里的 .local 主机名换成真实 IP；换不了就返回空 */
-function deLocalize(candidate, ip) {
-  if (!ip || !/\.local/i.test(candidate)) return '';
-  const out = candidate.replace(/\s(\S+\.local)\s/, ' ' + ip + ' ');
-  return out === candidate ? '' : out;
-}
-
-/** SDP 里每条 .local 候选后面追加一条真实 IP 候选 */
-function withRealCandidates(sdp, ip) {
-  if (!ip || typeof sdp !== 'string' || !/\.local/i.test(sdp)) return sdp;
-  const lines = sdp.split(/\r?\n/);
-  const out = [];
-  for (const line of lines) {
-    out.push(line);
-    if (line.startsWith('a=candidate:')) {
-      const alt = deLocalize(line.slice(2), ip);
-      if (alt) out.push('a=' + alt);
-    }
-  }
-  return out.join('\r\n');
-}
-
 // ---------------------------------------------------------------- JSON 工具
 function json(c, code, data) {
   return c.json(data, code, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -176,18 +170,11 @@ async function readJson(c, limit = 2 * 1024 * 1024) {
 // ---------------------------------------------------------------- 房间状态
 /** @type {Map<string, {id:string,name:string,res:import('node:http').ServerResponse,joinedAt:number,queue:string[],queued:number,writing:boolean,dead:boolean,timer:any}>} */
 const clients = new Map();
-/** @type {Map<string, {name:string,path:string,created:number}>} */
+/** @type {Map<string, {fid:string,name:string,path:string,created:number,from:string,fromName:string,to:string[],size:number,progress:Map<string,number>,stopped:Set<string>,readers:Set}>} */
 const files = new Map();
 /** 上传中的 fid → 终止入口，所有失败路径都走这里的 abort */
-/** @type {Map<string, {created:number,abort:() => void}>} */
+/** @type {Map<string, {fid:string,from:string,name:string,to:string[],created:number,abort:(reason:string)=>void}>} */
 const uploads = new Map();
-
-/** 新版分段中继：fid -> 内存缓冲与读取游标 */
-const streams = new Map();
-const MAX_SEG = 4 * 1024 * 1024;
-const STREAM_BUFFER_HIGH = 16 * 1024 * 1024;
-const STREAM_MAX = 192 * 1024 * 1024;
-const STREAM_TTL = 15 * 60 * 1000;
 
 // ---------------------------------------------------------------- SSE 工具（有界队列）
 function dropClient(client) {
@@ -248,14 +235,22 @@ function notifyClient(id, event, data) {
 // ---------------------------------------------------------------- 路由
 const app = new Hono();
 
-app.get('/api/info', (c) => json(c, 200, {
-  ok: true,
-  port: PORT,
-  addresses: lanAddresses(),
-  peers: clients.size,
-  roster: short([...clients.values()]),
-  relayTTL: FILE_TTL
-}));
+app.get('/api/info', (c) => {
+  const cfg = uploadConfig();
+  return json(c, 200, {
+    ok: true,
+    port: PORT,
+    addresses: lanAddresses(),
+    peers: clients.size,
+    roster: short([...clients.values()]),
+    relayTTL: FILE_TTL,
+    uploadConfig: {
+      chunkSize: cfg.chunkSize,
+      chunkThreshold: cfg.chunkThreshold,
+      chunkRetries: cfg.chunkRetries
+    }
+  });
+});
 
 // SSE：服务端外部广播模型，不使用 streamSSE
 app.get('/api/join', (c) => {
@@ -346,30 +341,6 @@ app.post('/api/text', async (c) => {
   return json(c, 200, { ok: true, sent, declined });
 });
 
-app.post('/api/signal', async (c) => {
-  const body = (await readJson(c)) || {};
-  const target = clients.get(body.to);
-  if (!target) return json(c, 404, { error: 'peer offline' });
-  if (!allowsIn(body.to, body.from)) return json(c, 403, { error: 'declined' });
-  // 桌面页从 127.0.0.1 访问时 socket 看不到 LAN IP，回退到本机已发现的局域网地址
-  const ip = realIpOf(c.env.incoming) || (lanAddresses()[0] || {}).ip || '';
-  const data = body.data || {};
-  if (data.sdp && typeof data.sdp.sdp === 'string') {
-    data.sdp.sdp = withRealCandidates(data.sdp.sdp, ip);
-  }
-  let altCandidate = '';
-  if (data.t === 'ice' && data.c && typeof data.c.candidate === 'string') {
-    altCandidate = deLocalize(data.c.candidate, ip);
-  }
-  if (!sseSend(target, 'signal', { from: body.from, data })) {
-    return json(c, 502, { error: 'peer gone' });
-  }
-  if (altCandidate) {
-    sseSend(target, 'signal', { from: body.from, data: { t: 'ice', c: { ...data.c, candidate: altCandidate } } });
-  }
-  return json(c, 200, { ok: true, ip: ip || undefined });
-});
-
 /** 上传即落盘：原始 incoming 流直接写临时文件，完成再 SSE 通知下载 */
 function saveRelay(c) {
   const incoming = c.env.incoming;
@@ -414,14 +385,16 @@ function saveRelay(c) {
       try { got = fs.statSync(dest).size; }
       catch (_) { settled = false; fail('disk'); return; }
       if (size && got !== size) { settled = false; fail('incomplete'); return; }
-      files.set(fid, { name, path: dest, created: Date.now() });
-      const payload = { fid, name, size: got, from, fromName, url: '/api/relay/file/' + fid };
-      for (const tid of accepted) notifyClient(tid, 'relay-file', payload);
+      files.set(fid, { fid, name, path: dest, created: Date.now(), from, fromName,
+        to: accepted, size: got, progress: new Map(), stopped: new Set(), readers: new Set() });
+      for (const tid of accepted) notifyClient(tid, 'relay-file', {
+        fid, name, size: got, from, fromName, url: '/api/relay/file/' + fid + '?by=' + tid
+      });
       if (declined) notifyClient(from, 'relay-declined', { fid, name, by: '', byName: '' });
       resolve(json(c, 200, { ok: true, fid, size: got }));
     };
 
-    uploads.set(fid, { created: Date.now(), abort: () => fail('timeout') });
+    uploads.set(fid, { fid, from, name, to: accepted, created: Date.now(), abort: fail });
     // 句柄尚未关闭时 unlink 可能失败（Windows），close 后再补一次
     ws.once('close', () => {
       if (!failed) return;
@@ -442,156 +415,277 @@ function saveRelay(c) {
 }
 app.post('/api/relay/upload', saveRelay);
 
-/** 下载：保留 Content-Length / Type / Disposition，移动端可保存或系统分享 */
+// 移动浏览器上传几百 MB 容易整包中断：分片上传，单片失败只重传该片
+const MAX_CHUNKS = 4096;
+function saveRelayChunk(c) {
+  const incoming = c.env.incoming;
+  const q = c.req.query();
+  const reject = (code, data) => { incoming.resume(); return json(c, code, data); };
+
+  const name = String(q.name || 'file.bin').slice(0, 300);
+  const to = String(q.to || '*');
+  const from = String(q.from || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+  const fromName = String(q.fromName || '某台设备').trim().slice(0, 40) || '某台设备';
+  const size = Number(q.size);
+  const index = Number(q.index);
+  const total = Number(q.chunks);
+  if (!Number.isSafeInteger(size) || size <= 0) return reject(400, { error: 'bad size' });
+
+  const wantedFid = String(q.fid || '').replace(/[^a-zA-Z0-9]/g, '').slice(0, 64);
+  let up = wantedFid ? uploads.get(wantedFid) : null;
+  if (wantedFid && !up && files.has(wantedFid)) {
+    // 响应丢失后重发最后一片：幂等返回，绝不再落一份新文件
+    return reject(200, { ok: true, fid: wantedFid, done: true, size: files.get(wantedFid).size });
+  }
+  // 进行中的上传沿用开始时的分片大小，改配置不影响它
+  const chunkSize = up ? up.chunkSize : uploadConfig().chunkSize;
+  const expected = Math.ceil(size / chunkSize);
+  if (!Number.isSafeInteger(index) || !Number.isSafeInteger(total) ||
+      total !== expected || total > MAX_CHUNKS || index < 0 || index >= total) {
+    return reject(400, { error: 'bad chunk' });
+  }
+  if (up && (up.from !== from || up.name !== name || up.size !== size || up.chunks !== total)) {
+    return reject(403, { error: 'not allowed' });
+  }
+  if (!up) {
+    const picked = pickTargets(to, from);
+    if (!picked.ok.length) return reject(403, { error: 'declined', declined: picked.declined });
+    let fid = wantedFid;
+    if (!fid) {
+      do { fid = crypto.randomBytes(10).toString('hex'); } while (files.has(fid) || uploads.has(fid));
+    } else if (files.has(fid) || uploads.has(fid)) {
+      return reject(409, { error: 'fid conflict' });
+    } else if (index !== 0) {
+      // 会话已超时 / 被撤回：不能让客户端带着旧 fid 从中间继续
+      return reject(409, { error: 'expired' });
+    }
+    const dest = path.join(TMP_DIR, fid);
+    try { fs.closeSync(fs.openSync(dest, 'w')); }
+    catch (_) { return reject(500, { error: 'disk' }); }
+    up = { fid, from, name, to: picked.ok, fromName, size, chunks: total, chunkSize,
+      declined: picked.declined, parts: new Set(), dest, created: Date.now(), reason: '', abort: null };
+    up.abort = (reason) => {
+      if (uploads.get(fid) !== up) return;
+      uploads.delete(fid);
+      up.reason = reason;
+      try { fs.unlinkSync(dest); } catch (_) { /* ignore */ }
+      notifyClient(from, 'relay-abort', { fid, name, reason });
+    };
+    uploads.set(fid, up);
+  }
+  const fid = up.fid;
+  up.created = Date.now(); // 慢网络下延续超时窗口
+
+  return new Promise((resolve) => {
+    const alive = () => uploads.get(fid) === up;
+    const closed = (code, data) => {
+      if (!incoming.readableEnded) incoming.resume();
+      resolve(json(c, code, data));
+    };
+    let fd = -1;
+    try {
+      fd = fs.openSync(up.dest, 'r+');
+      fs.ftruncateSync(fd, up.size); // 坏分片可能写过尾，重传前先恢复声明长度
+    } catch (_) {
+      try { if (fd >= 0) fs.closeSync(fd); } catch (_) { /* ignore */ }
+      return closed(500, { error: 'disk' });
+    }
+    let settled = false, got = 0;
+    const offset = index * up.chunkSize;
+    const want = Math.min(up.chunkSize, up.size - offset);
+    const fail = (reason, code) => {
+      if (settled) return;
+      settled = true;
+      try { fs.closeSync(fd); } catch (_) { /* ignore */ }
+      // 单片失败不清空已收到的其它分片，前端重试这一片即可
+      closed(alive() ? (code || 500) : 409, { error: alive() ? reason : (up.reason || 'cancelled') });
+    };
+    incoming.on('data', (chunk) => {
+      if (settled) return;
+      if (got + chunk.length > want) { fail('bad chunk', 400); return; }
+      try {
+        let pos = 0;
+        while (pos < chunk.length) {
+          const n = fs.writeSync(fd, chunk, pos, chunk.length - pos, offset + got);
+          if (!Number.isFinite(n) || n <= 0 || offset + got + n > up.size) { fail('bad chunk', 400); return; }
+          pos += n;
+          got += n;
+        }
+      } catch (_) { fail('disk'); }
+    });
+    incoming.on('aborted', () => fail('upload-aborted'));
+    incoming.on('error', () => fail('upload-error'));
+    incoming.on('close', () => { if (!incoming.readableEnded && !settled) fail('upload-aborted'); });
+    incoming.on('end', () => {
+      if (settled) return;
+      settled = true;
+      try { fs.closeSync(fd); } catch (_) { /* ignore */ }
+      if (!alive()) return resolve(json(c, 409, { error: up.reason || 'cancelled' }));
+      if (got !== want) return resolve(json(c, 400, { error: 'incomplete chunk' }));
+      up.parts.add(index);
+      if (up.parts.size < up.chunks) {
+        return resolve(json(c, 200, { ok: true, fid, done: false, received: [...up.parts] }));
+      }
+      let written = 0;
+      try { written = fs.statSync(up.dest).size; }
+      catch (_) { up.abort('disk'); return resolve(json(c, 500, { error: 'disk' })); }
+      if (written !== up.size) { up.abort('incomplete'); return resolve(json(c, 500, { error: 'incomplete' })); }
+      uploads.delete(fid);
+      files.set(fid, { fid, name, path: up.dest, created: Date.now(), from: up.from,
+        fromName: up.fromName, to: up.to, size: written,
+        progress: new Map(), stopped: new Set(), readers: new Set() });
+      for (const tid of up.to) notifyClient(tid, 'relay-file', {
+        fid, name, size: written, from: up.from, fromName: up.fromName,
+        url: '/api/relay/file/' + fid + '?by=' + tid
+      });
+      if (up.declined) notifyClient(up.from, 'relay-declined', { fid, name, by: '', byName: '' });
+      resolve(json(c, 200, { ok: true, fid, done: true, size: written, received: [...up.parts] }));
+    });
+  });
+}
+app.post('/api/relay/upload-chunk', saveRelayChunk);
+
+/** 下载：支持 Range 断点续传；按接收方分别回报进度 */
 function serveRelay(c) {
   const fid = c.req.param('fid').replace(/[^a-zA-Z0-9]/g, '');
+  const by = (c.req.query('by') || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
   const f = files.get(fid);
   if (!f || !fs.existsSync(f.path)) return json(c, 404, { error: 'expired' });
   const st = fs.statSync(f.path);
   const outgoing = c.env.outgoing;
-  outgoing.writeHead(200, {
+  // 暂停后从已下载字节继续；Range 非法则退回全量下载
+  const m = /^bytes=(\d+)-$/.exec(c.env.incoming.headers.range || '');
+  const start = m && Number(m[1]) > 0 && Number(m[1]) < st.size ? Number(m[1]) : 0;
+  const headers = {
     'Content-Type': mimeOf(f.name),
-    'Content-Length': st.size,
+    'Content-Length': st.size - start,
     'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(f.name),
+    'Accept-Ranges': 'bytes',
     'Cache-Control': 'no-store'
+  };
+  if (start) headers['Content-Range'] = 'bytes ' + start + '-' + (st.size - 1) + '/' + st.size;
+  outgoing.writeHead(start ? 206 : 200, headers);
+  if (c.req.method === 'HEAD') { outgoing.end(); return RESPONSE_ALREADY_SENT; }
+
+  const rs = fs.createReadStream(f.path, { start });
+  const reader = { rs, outgoing, by };
+  f.readers.add(reader);
+  rs.on('close', () => f.readers.delete(reader));
+  // 每个接收方各自记一份进度；每 200ms 回报一次，结束时补一次满进度
+  let read = 0;
+  let lastAt = 0;
+  let finished = false;
+  const report = (got) => {
+    const total = Math.min(st.size, start + got);
+    if (by) f.progress.set(by, total);
+    notifyClient(f.from, 'relay-download', { fid, name: f.name, got: total, size: st.size, by });
+  };
+  rs.on('data', (chunk) => {
+    read += chunk.length;
+    const now = Date.now();
+    if (now - lastAt > 200) { lastAt = now; report(read); }
   });
-  if (c.req.method === 'HEAD') outgoing.end();
-  else {
-    const rs = fs.createReadStream(f.path);
-    rs.on('error', () => { if (!outgoing.destroyed) outgoing.destroy(); });
-    rs.pipe(outgoing);
-  }
+  rs.on('end', () => { finished = true; report(st.size - start); });
+  rs.on('error', () => { if (!outgoing.destroyed) outgoing.destroy(); });
+  // 连接断开（对端取消 / 撤回）：立即停止读盘，并让发送端不再停在"对方下载中"
+  outgoing.on('close', () => {
+    rs.destroy();
+    const active = [...f.readers].filter((r) => r !== reader).length;
+    if (!finished) notifyClient(f.from, 'relay-download-stop', {
+      fid, name: f.name, got: Math.min(st.size, start + read), size: st.size, by,
+      active, stopped: f.stopped.has(by)
+    });
+  });
+  rs.pipe(outgoing);
   return RESPONSE_ALREADY_SENT;
 }
 app.get('/api/relay/file/:fid', serveRelay);
 app.on('HEAD', '/api/relay/file/:fid', serveRelay);
 
-// ---------------------------------------------------------------- 新版分段中继
-// 前端按 1 MiB 一块调用 /api/relay/push，接收方按 offset 调 /api/relay/stream/<fid>。
-function cleanFid(value) {
-  return String(value || '').replace(/[^A-Za-z0-9]/g, '').slice(0, 64);
+// 撤回落盘文件：断开所有在途下载，不留还能继续读的连接
+function revoke(f) {
+  files.delete(f.fid);
+  for (const r of f.readers) { r.rs.destroy(); r.outgoing.destroy(); }
+  f.readers.clear();
+  try { fs.unlinkSync(f.path); } catch (_) { /* Windows 句柄未关时交给 gc 兜底 */ }
 }
 
-function streamEnd(st) {
-  return st.base + st.bytes;
-}
-
-function streamSlice(st, offset, max) {
-  const parts = [];
-  let left = max;
-  for (const part of st.chunks) {
-    const partEnd = part.from + part.data.length;
-    if (partEnd <= offset) continue;
-    const skip = offset > part.from ? offset - part.from : 0;
-    const take = Math.min(left, part.data.length - skip);
-    if (take > 0) {
-      parts.push(part.data.subarray(skip, skip + take));
-      left -= take;
-    }
-    if (left <= 0) break;
+// 某个接收方取消：只断它自己的下载连接，其它接收方与文件都保持原样
+function stopReceiver(f, by) {
+  f.stopped.add(by);
+  let active = 0;
+  for (const r of f.readers) {
+    if (r.by === by) { r.rs.destroy(); r.outgoing.destroy(); }
+    else if (!r.outgoing.destroyed) active++;
   }
-  return Buffer.concat(parts);
-}
-
-function trimStream(st) {
-  if (!st.readers.size) return;
-  let min = Infinity;
-  for (const off of st.readers.values()) if (off < min) min = off;
-  if (!Number.isFinite(min) || min <= st.base) return;
-  let dropped = 0;
-  while (st.chunks.length && dropped + st.chunks[0].data.length <= min - st.base) {
-    dropped += st.chunks.shift().data.length;
-  }
-  st.bytes -= dropped;
-  st.base += dropped;
-}
-
-app.post('/api/relay/push', async (c) => {
-  const q = c.req.query();
-  const fid = cleanFid(q.fid);
-  if (!fid) return json(c, 400, { error: 'fid required' });
-  const offset = Math.max(0, Number(q.offset) || 0);
-  const chunk = Buffer.from(await c.req.arrayBuffer());
-
-  let st = streams.get(fid);
-  if (!st) {
-    if (offset > 0) return json(c, 410, { error: 'lost' });
-    const name = (q.name || 'file.bin').slice(0, 300);
-    const from = String(q.from || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
-    const fromName = String(q.fromName || '某台设备').trim().slice(0, 40) || '某台设备';
-    const { ok: accepted, declined } = pickTargets(q.to || '*', from);
-    if (!accepted.length) {
-      const incoming = c.env.incoming;
-      if (incoming && typeof incoming.resume === 'function') incoming.resume();
-      return json(c, 403, { error: 'declined', declined });
-    }
-    st = {
-      fid, name, size: Number(q.size) || 0, from, fromName,
-      chunks: [], bytes: 0, base: 0, written: 0, eof: false,
-      created: Date.now(), last: Date.now(), readers: new Map()
-    };
-    streams.set(fid, st);
-    const payload = { fid, name, size: st.size, from, fromName, url: '/api/relay/stream/' + fid };
-    for (const tid of accepted) notifyClient(tid, 'relay-start', payload);
-    if (declined) notifyClient(from, 'relay-declined', { fid, name, by: '', byName: '' });
-  }
-
-  if (st.bytes > STREAM_BUFFER_HIGH) {
-    return json(c, 503, { ok: false, error: 'busy', end: st.written, written: st.written });
-  }
-
-  const end = streamEnd(st);
-  if (offset === end) {
-    if (chunk.length) {
-      st.chunks.push({ from: end, data: chunk });
-      st.bytes += chunk.length;
-      st.written += chunk.length;
-    }
-  } else if (offset + chunk.length > end) {
-    return json(c, 409, { error: 'gap', end: st.written, written: st.written });
-  }
-
-  st.last = Date.now();
-  if ((q.last || '') === '1') st.eof = true;
-  if (st.bytes > STREAM_MAX) {
-    streams.delete(fid);
-    return json(c, 500, { error: 'too large' });
-  }
-  return json(c, 200, { ok: true, fid, end: streamEnd(st), written: st.written, eof: st.eof });
-});
-
-app.get('/api/relay/stream/:fid', (c) => {
-  const fid = cleanFid(c.req.param('fid'));
-  const st = streams.get(fid);
-  if (!st) return json(c, 404, { error: 'expired' });
-  const offset = Math.max(0, Number(c.req.query('offset')) || 0);
-  if (offset < st.base) return json(c, 410, { error: 'expired' });
-  const rid = String(c.req.query('rid') || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'anon';
-  const end = streamEnd(st);
-  const from = Math.min(offset, end);
-  const body = streamSlice(st, from, MAX_SEG);
-  st.readers.set(rid, from + body.length);
-  st.last = Date.now();
-  trimStream(st);
-  return new Response(body, {
-    status: 200,
-    headers: {
-      'Content-Type': mimeOf(st.name),
-      'Cache-Control': 'no-store',
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Expose-Headers': 'X-Relay-Start,X-Relay-End,X-Relay-Eof,X-Relay-Size',
-      'X-Relay-Start': String(from),
-      'X-Relay-End': String(end),
-      'X-Relay-Eof': st.eof ? '1' : '0',
-      'X-Relay-Size': String(st.size || 0)
-    }
+  notifyClient(f.from, 'relay-download-stop', {
+    fid: f.fid, name: f.name, got: f.progress.get(by) || 0, size: f.size, by, active, stopped: true
   });
+}
+
+// 发送方取消=全局撤回；接收方取消=只停自己。上传中与已落盘都能撤回
+app.post('/api/relay/cancel', async (c) => {
+  const body = (await readJson(c)) || {};
+  const fid = String(body.fid || '').replace(/[^a-zA-Z0-9]/g, '');
+  const by = String(body.by || body.from || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+  const name = String(body.name || '').slice(0, 300);
+  // 上传响应还没回来时前端没有 fid：用 上传方 + 文件名 兜底
+  const match = (x) => x.from === by && x.name === name;
+  const guess = by && name;
+  const f = files.get(fid) || (guess ? [...files.values()].find(match) : null);
+  const up = uploads.get(fid) || (guess ? [...uploads.values()].find(match) : null);
+  if (!f && !up) return json(c, 404, { error: 'expired' });
+  const it = f || up;
+  if (it.from !== by && !(it.to || []).includes(by)) return json(c, 403, { error: 'not allowed' });
+  if (up) up.abort('cancelled'); // 尚未落盘：直接掐断上传，不给它落盘的机会
+  if (f && f.from === by) revoke(f);
+  else if (f) stopReceiver(f, by);
+  if (!f || f.from === by) broadcast('relay-cancel', { fid: it.fid, name: it.name, by });
+  return json(c, 200, { ok: true, fid: it.fid });
 });
 
-app.get('/api/relay/progress', (c) => {
-  const st = streams.get(cleanFid(c.req.query('fid')));
-  if (!st) return json(c, 200, { ok: false, written: 0, size: 0, eof: false });
-  return json(c, 200, { ok: true, written: st.written, size: st.size, eof: st.eof, end: streamEnd(st) });
+// 发送方重新推送：文件还在中继上，重新通知误取消 / 离线的接收方
+app.post('/api/relay/resend', async (c) => {
+  const body = (await readJson(c, 64 * 1024)) || {};
+  const fid = String(body.fid || '').replace(/[^a-zA-Z0-9]/g, '');
+  const by = String(body.by || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+  const f = files.get(fid);
+  if (!f || !fs.existsSync(f.path)) return json(c, 404, { error: 'expired' });
+  if (f.from !== by) return json(c, 403, { error: 'not allowed' });
+  const want = Array.isArray(body.to) && body.to.length ? body.to.map(String) : f.to;
+  const sent = [];
+  for (const tid of new Set(want)) {
+    if (!f.to.includes(tid)) continue;
+    f.stopped.delete(tid);   // 清除拒收标记：对方刷新后也能在收件箱看到
+    f.progress.delete(tid);
+    if ([...f.readers].some((r) => r.by === tid)) continue; // 正在下载的不重复推
+    if (!clients.has(tid) || !allowsIn(tid, f.from)) continue;
+    notifyClient(tid, 'relay-file', {
+      fid, name: f.name, size: f.size, from: f.from, fromName: f.fromName,
+      url: '/api/relay/file/' + fid + '?by=' + tid
+    });
+    sent.push(tid);
+  }
+  notifyClient(f.from, 'relay-resent', { fid, name: f.name, to: sent });
+  return json(c, 200, { ok: true, fid, sent });
+});
+
+// 页面刷新后重建进度：只返回与本机相关的中继文件及各接收方已下载字节
+app.get('/api/relay/state', (c) => {
+  const forId = (c.req.query('for') || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+  const list = [];
+  for (const f of files.values()) {
+    // 自己已拒收的文件刷新后不再回到收件箱；发送方仍要看到（用于展示"已停止"）
+    if (f.from !== forId && !(f.to.includes(forId) && !f.stopped.has(forId))) continue;
+    let size = 0;
+    try { size = fs.statSync(f.path).size; } catch (_) { continue; }
+    list.push({
+      fid: f.fid, name: f.name, size, from: f.from, fromName: f.fromName, to: f.to,
+      url: '/api/relay/file/' + f.fid + '?by=' + forId,
+      progress: [...f.progress], stopped: [...f.stopped], readers: f.readers.size
+    });
+  }
+  return json(c, 200, { ok: true, files: list });
 });
 
 // 静态资源：保留内嵌资源分支与 dist/src 回退，不用 serveStatic
@@ -654,16 +748,10 @@ const server = serve({
 const gc = setInterval(() => {
   const now = Date.now();
   for (const [fid, f] of files) {
-    if (now - f.created > FILE_TTL) {
-      try { fs.unlinkSync(f.path); } catch (_) { /* ignore */ }
-      files.delete(fid);
-    }
+    if (now - f.created > FILE_TTL) revoke(f);
   }
   for (const [fid, up] of uploads) {
-    if (now - up.created > UPLOAD_TIMEOUT) up.abort();
-  }
-  for (const [fid, st] of streams) {
-    if (now - st.last > STREAM_TTL) streams.delete(fid);
+    if (now - up.created > UPLOAD_TIMEOUT) up.abort('timeout');
   }
   // 兜底清扫：任何未登记且已过期的半成品
   for (const name of fs.readdirSync(TMP_DIR)) {
@@ -678,7 +766,7 @@ function shutdown() {
   for (const c of clients.values()) {
     try { c.res.end(); } catch (_) { /* ignore */ }
   }
-  for (const up of uploads.values()) up.abort();
+  for (const up of uploads.values()) up.abort('shutdown');
   try { fs.rmSync(TMP_DIR, { recursive: true, force: true }); } catch (_) { /* ignore */ }
   process.exit(0);
 }
@@ -712,7 +800,7 @@ server.on('listening', () => {
     for (const a of addrs) console.log('    ' + a.url.padEnd(30) + ' [' + a.iface + ']');
   }
   console.log(line);
-  console.log('  文件优先 P2P 直传；连不上时上传服务器，落盘后通知对端下载');
+  console.log('  文件上传到本机服务器后落盘，再通知对端下载');
   console.log('  Ctrl+C 退出\n');
   openBrowser('http://127.0.0.1:' + PORT);
 });

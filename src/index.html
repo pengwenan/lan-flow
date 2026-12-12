@@ -51,6 +51,7 @@
         <div class="card-head"><h2>我的设备</h2></div>
         <label class="field"><span>显示名称</span><input id="myName" maxlength="40" autocomplete="off" spellcheck="false"></label>
         <label class="switch"><input type="checkbox" id="autoDl"><span>收到文件后自动下载</span></label>
+        <p class="tip">关闭后文件只出现在收件箱，由你决定是否下载；下载和发送都可随时取消</p>
       </section>
     </aside>
 
@@ -60,11 +61,11 @@
           <div class="drop-icon" aria-hidden="true">
             <svg viewBox="0 0 48 48" width="42" height="42"><path d="M24 32V10m0 0-8 8m8-8 8 8M8 30v6a4 4 0 0 0 4 4h24a4 4 0 0 0 4-4v-6" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
           </div>
-          <h2>把文件拖到这里</h2>
-          <p id="sendHint">请先在左侧选择接收设备</p>
+          <h2 id="dropTitle">把文件拖到这里</h2>
+          <p id="sendHint">请先选择接收设备</p>
           <button id="pickBtn" class="btn primary">选择文件</button>
           <input type="file" id="fileInput" multiple hidden>
-          <div class="drop-foot">支持多文件 · 大小不限 · 优先点对点直传</div>
+          <div class="drop-foot">支持多文件 · 大小不限 · 经本机服务器中继</div>
         </div>
       </section>
 
@@ -76,7 +77,7 @@
         <div class="text-compose">
           <textarea id="textInput" rows="3" maxlength="8000" placeholder="输入文字，Ctrl / ⌘ + Enter 发送…"></textarea>
           <div class="text-compose-foot">
-            <span class="sub" id="textHint">请先在左侧选择接收设备</span>
+            <span class="sub" id="textHint">请先选择接收设备</span>
             <button id="textSend" class="btn primary">发送文本</button>
           </div>
         </div>
@@ -97,8 +98,7 @@
       </section>
 
       <section class="card inbox">
-        <div class="card-head"><h2>收到的文件</h2><span class="sub">点击下载可重复保存</span></div>
-        <div id="inboxProgress" class="task-list" style="display:none"></div>
+        <div class="card-head"><h2>收到的文件</h2><span class="sub">可中断下载 · 可重复保存</span></div>
         <div id="inboxList" class="inbox-list"></div>
       </section>
     </main>
@@ -106,7 +106,7 @@
 
   <footer>
     <span>纯局域网运行 · 无任何外部依赖 · 文件不经第三方服务器</span>
-    <span>直连失败会自动切换为服务器中继，功能不受影响</span>
+    <span>文件经本机服务器中转，对方下载后可重复保存</span>
   </footer>
 </div>
 <div id="saveDock" class="save-dock" hidden></div>

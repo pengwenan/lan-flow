@@ -8,6 +8,7 @@
   "main": "server.js",
   "files": [
     "server.js",
+    "config.json",
     "dist",
     "README.md"
   ],
@@ -20,8 +21,7 @@
   "keywords": [
     "lan",
     "file-transfer",
-    "p2p",
-    "webrtc",
+    "relay",
     "local-network",
     "npx",
     "offline"

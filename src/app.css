@@ -126,9 +126,7 @@ aside, main { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
 .peer-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
 .peer-name { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tag { font-size: 10.5px; font-weight: 600; width: fit-content; padding: 1px 6px; border-radius: 5px; }
-.tag.p2p { background: #e3f4ec; color: #0f7a58; }
-.tag.relay { background: var(--amber-soft); color: var(--amber); }
-.tag.wait { background: #eef1ee; color: var(--ink-3); }
+.tag.ok { background: #e3f4ec; color: #0f7a58; }
 .tag.lock { background: #fdecec; color: #b4362f; }
 .peer.muted .avatar { opacity: .55; }
 .peer.muted .peer-name { color: var(--ink-3); }
@@ -209,14 +207,27 @@ aside, main { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
 .task-top { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
 .task-name { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-state { font-size: 11.5px; color: var(--ink-3); flex: none; }
+.task-state.waiting, .task-state.downloading { color: #3f68b5; }
 .task-state.done { color: var(--brand); font-weight: 600; }
 .task-state.error { color: var(--red); }
 .task-state.cancelled { color: var(--ink-3); }
-.task-meta { font-size: 11px; color: var(--ink-3); margin: 2px 0 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-resend, .task-retry { border: 0; background: none; color: var(--brand); font-size: 11px; padding: 0; flex: none; }
+.task-resend:hover, .task-retry:hover { text-decoration: underline; }
+.task-resend[hidden], .task-retry[hidden] { display: none; }
+.task-meta { font-size: 11px; color: var(--ink-3); margin: 2px 0 6px; overflow-wrap: anywhere; }
 .bar { height: 5px; background: var(--line-2); border-radius: 99px; overflow: hidden; }
 .bar i { display: block; height: 100%; width: 0; border-radius: 99px; background: linear-gradient(90deg, var(--brand-2), var(--brand)); transition: width .12s linear; }
 .bar.done i { background: #22a06b; }
 .bar.error i, .bar.cancelled i { background: #d9a19b; }
+.bar.paused i { background: #b8c0ba; }
+.bar.rx { margin-top: 4px; }
+.bar.rx i { background: linear-gradient(90deg, #6b8fd4, #3f68b5); }
+.bar.rx.stopped i { background: #b8c0ba; }
+.rx-list { margin-top: 6px; display: flex; flex-direction: column; gap: 5px; }
+.rx-list:empty { display: none; }
+.rx-row { min-width: 0; }
+.rx-name { display: block; font-size: 10.5px; color: var(--ink-2); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.rx-row .bar.rx { height: 4px; margin-top: 2px; }
 .task-cancel { border: 0; background: none; color: var(--ink-3); font-size: 19px; line-height: 1; padding: 2px 4px; align-self: flex-start; }
 .task-cancel:hover { color: var(--red); }
 .empty { text-align: center; color: var(--ink-3); font-size: 12.5px; padding: 22px 10px; }
@@ -224,16 +235,24 @@ aside, main { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
 .empty span { font-size: 11px; color: #a3b0a8; }
 #emptyTasks { padding: 12px; }
 
-.inbox-list { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
-.file-card { display: flex; align-items: center; gap: 11px; min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 11px; background: #fafbf9; }
+.inbox-list { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+.file-card {
+  display: grid; grid-template-columns: 36px minmax(0, 1fr) auto;
+  align-items: center; gap: 11px; min-width: 0; padding: 12px;
+  border: 1px solid var(--line); border-radius: 11px; background: #fafbf9;
+}
 .file-icon { width: 36px; height: 36px; border-radius: 9px; background: #eef2ed; color: var(--ink-2); display: grid; place-items: center; font-size: 9.5px; font-weight: 700; letter-spacing: .3px; flex: none; }
-.file-info { display: flex; flex-direction: column; min-width: 0; flex: 1; gap: 2px; }
-.file-name { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.file-sub { font-size: 11px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.file-sub em { font-style: normal; color: var(--brand); }
-.file-sub em.relay { color: var(--amber); }
-.dl { border: 1px solid var(--line); background: #fff; color: var(--brand); font-size: 12px; font-weight: 600; padding: 6px 12px; border-radius: 8px; flex: none; }
+.file-info { display: flex; flex-direction: column; min-width: 0; gap: 3px; }
+.file-name { font-size: 13px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
+.file-sub { font-size: 11px; color: var(--ink-3); overflow-wrap: anywhere; }
+.file-progress { margin-top: 3px; }
+.file-progress .bar { height: 4px; }
+.file-progress-text { display: block; margin-top: 4px; font-size: 10.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.file-actions { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.dl { border: 1px solid var(--line); background: #fff; color: var(--brand); font-size: 12px; font-weight: 600; padding: 8px 14px; border-radius: 8px; min-height: 36px; white-space: nowrap; }
 .dl:hover { background: var(--brand-soft); border-color: #b6ddcb; }
+.file-remove { border: 1px solid var(--line); background: #fff; color: var(--ink-3); font-size: 17px; line-height: 1; width: 36px; height: 36px; border-radius: 8px; flex: none; }
+.file-remove:hover { color: var(--red); border-color: #e8b9b4; }
 
 footer { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; color: var(--ink-3); font-size: 11px; padding: 18px 4px 8px; }
 
@@ -281,8 +300,33 @@ footer { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wr
   .topbar { margin-bottom: 16px; }
   .brand-text p { display: none; }
   .net { display: none; }
-  .drop-inner { min-height: 200px; }
-  footer { flex-direction: column; gap: 2px; }
   #toast { right: 12px; left: 12px; bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
   .toast { max-width: none; }
+}
+
+/* 窄屏 / 触屏没有拖拽上传：收掉虚线框与图标，只留一个明确的选择文件入口 */
+@media (max-width: 900px), (pointer: coarse) {
+  .card { padding: 14px; }
+  .drop { padding: 0; }
+  .card-head { margin-bottom: 10px; }
+  .card-head .sub, .access .tip, .devices .tip, footer { display: none; }
+  .drop-inner { min-height: 0; gap: 6px; margin: 0; padding: 12px 14px 14px; border: 0; background: none; }
+  .drop-icon, .drop-foot { display: none; }
+  .drop-inner h2 { font-size: 14px; }
+  .drop-inner .btn.primary { width: 100%; padding: 12px; font-size: 14px; }
+  .drop:hover .drop-inner { transform: none; background: none; }
+}
+
+/* 窄屏：下载卡片改两行，按钮整行铺满便于点按；长文件名换行不截断 */
+@media (max-width: 600px) {
+  .file-card { grid-template-columns: 36px minmax(0, 1fr); row-gap: 9px; }
+  .file-icon { grid-row: 1 / span 2; align-self: start; }
+  .file-info { grid-column: 2; }
+  .file-actions { grid-column: 2; }
+  .file-actions .dl { flex: 1; }
+  .task-top { flex-wrap: wrap; gap: 2px 8px; }
+  .task-name { white-space: normal; overflow-wrap: anywhere; }
+  .rx-list { gap: 7px; }
+  .save-dock { gap: 6px; padding: 10px; }
+  .sd-save { padding: 8px 12px; }
 }

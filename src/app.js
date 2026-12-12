@@ -1,24 +1,13 @@
 'use strict';
 
-/* LAN Flow 前端：房间 / WebRTC 直传 / HTTP 中继兜底 / 界面 */
+/* LAN Flow 前端：房间 / 文件中继 / 界面 */
 
-const CHUNK = 64 * 1024; // DataChannel 单条消息上限，不能按文件大小放大
-const P2P_TIMEOUT = 8000;
 // iPadOS 13+ 会伪装成 Mac，用触点数兜底识别
 const IS_MOBILE = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
   (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
-// 背压水位随内存自适应：大内存机器允许更多数据在途，减少等待次数
-const MEM_GB = navigator.deviceMemory || (IS_MOBILE ? 4 : 8);
-const BIG_MEM = MEM_GB >= 8;
-const HIGH_WATER = (BIG_MEM ? 32 : 8) * 1024 * 1024;
-const LOW_WATER = (BIG_MEM ? 16 : 4) * 1024 * 1024;
-// 读取块随文件大小自适应：小文件一次读完，大文件分块读，减少异步往返又不爆内存
-function readSizeFor(size) {
-  const cap = BIG_MEM ? 16 * 1024 * 1024 : 4 * 1024 * 1024;
-  if (size <= cap) return Math.max(size, 1);
-  if (size <= 256 * 1024 * 1024) return cap;
-  return cap * 2; // 超大文件用更大块，异步次数再减半
-}
+// 窄屏 / 触屏没有拖拽上传：与 CSS 用同一个条件收敛界面和文案
+const SIMPLE_UI = window.matchMedia('(max-width: 900px), (pointer: coarse)').matches;
+const noSelHint = SIMPLE_UI ? '请先选择接收设备' : '请先在左侧选择接收设备';
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (m) =>
@@ -31,10 +20,15 @@ const fmtSize = (n) => {
   return (i === 0 ? v : v.toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2)) + ' ' + u[i];
 };
 const fmtSpeed = (n) => n > 0 ? fmtSize(n) + '/s' : '';
+const pctOf = (a, b) => b ? Math.min(100, a / b * 100).toFixed(0) : 0;
 const fmtTime = () => new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
 const hueOf = (id) => { let h = 0; for (const ch of id) h = (h * 31 + ch.charCodeAt(0)) % 360; return h; };
 const randomId = () => (crypto.randomUUID ? crypto.randomUUID().replace(/-/g, '').slice(0, 16)
   : Math.random().toString(36).slice(2) + Date.now().toString(36));
+// 手机端几百 MB 的单次 XHR 很容易整包中断：分片大小由服务端 config.json 下发
+let CHUNK_UPLOAD_SIZE = 16 * 1024 * 1024;
+let CHUNK_UPLOAD_MIN = 16 * 1024 * 1024;
+let CHUNK_RETRIES = 6;
 
 // 我在本轮会话里主动取消勾选的设备：只记"排除项"，刷新后依然保持屏蔽
 const blockedFromStore = (() => {
@@ -43,6 +37,23 @@ const blockedFromStore = (() => {
     return Array.isArray(v) ? v : [];
   } catch (_) { return []; }
 })();
+
+// 用户点"清理已完成"的任务不再被刷新快照 / 服务端状态重新加回来
+const clearedTaskStore = (() => {
+  try {
+    const v = JSON.parse(localStorage.getItem('lan-flow.cleared') || '[]');
+    return Array.isArray(v) ? v : [];
+  } catch (_) { return []; }
+})();
+const clearedTasks = new Set(clearedTaskStore.filter((x) => typeof x === 'string'));
+function markTaskCleared(r) {
+  if (!r || !r.fid) return;
+  clearedTasks.add(r.fid);
+  try {
+    localStorage.setItem('lan-flow.cleared', JSON.stringify([...clearedTasks].slice(-200)));
+  } catch (_) { /* 隐私模式忽略 */ }
+}
+const wasTaskCleared = (r) => !!(r && r.fid && clearedTasks.has(r.fid));
 
 const S = {
   id: sessionStorage.getItem('lan-flow.id') || randomId(),
@@ -55,8 +66,6 @@ const S = {
   es: null,
   online: false,
   rosterReady: false,
-  seq: 0,
-  incoming: new Map(),
   downloads: [],
   saveQueue: [],
   messages: [],
@@ -161,7 +170,8 @@ function connect() {
   });
 
   es.addEventListener('roster', (e) => {
-    applyRoster(JSON.parse(e.data).peers); // 增量更新，保留仍在线的直连
+    applyRoster(JSON.parse(e.data).peers);
+    syncRelayState(); // 花名册就绪后再校准，逐人进度才能显示设备名
   });
 
   es.addEventListener('peer-joined', (e) => {
@@ -191,54 +201,102 @@ function connect() {
 
   es.addEventListener('peer-left', (e) => {
     const id = JSON.parse(e.data).id;
-    const p = S.peers.get(id);
-    if (p) {
-      dropActiveIncoming(p);
-      try { if (p.dc) p.dc.close(); } catch (_) { /* ignore */ }
-      try { if (p.pc) p.pc.close(); } catch (_) { /* ignore */ }
-      S.peers.delete(id);
-    }
+    S.peers.delete(id);
     syncSelection();
     renderPeers();
-    renderInboxProgress();
-  });
-
-  es.addEventListener('signal', (e) => {
-    const d = JSON.parse(e.data);
-    handleSignal(d.from, d.data).catch(() => { /* ignore */ });
   });
 
   es.addEventListener('relay-file', (e) => {
     const d = JSON.parse(e.data);
     if (!acceptIncoming(d.from)) return;
-    const rec = {
-      name: d.name, size: d.size, url: d.url, download: d.name,
-      fromName: d.fromName, via: 'relay', time: fmtTime()
-    };
-    addDownload(rec);
-    // 移动端系统分享需要 File，提前异步取 blob，不阻塞界面
-    if (IS_MOBILE && navigator.canShare) {
-      fetch(d.url).then((r) => r.blob()).then((b) => { rec.blob = b; }).catch(() => { /* ignore */ });
+    const old = S.downloads.find((x) => x.fid === d.fid);
+    if (old) { // 重新发送：同一文件不重复建条目，重置为可下载
+      if (old.ctl) old.ctl.abort();
+      if (old.url.startsWith('blob:')) URL.revokeObjectURL(old.url);
+      Object.assign(old, { url: d.url, state: 'idle', got: 0, error: '', ctl: null, parts: [], chunks: [] });
+      renderDownloads();
+      if (S.autoDownload) startDownload(old, true);
+    } else {
+      addDownload({
+        fid: d.fid, name: d.name, size: d.size, url: d.url, download: d.name,
+        fromName: d.fromName, time: fmtTime(), state: 'idle', got: 0
+      });
     }
     toast('收到文件：' + d.name, 'good');
   });
 
-  // 接收方拒收：发送端不要假装成功
-  es.addEventListener('relay-declined', (e) => {
+  // 每个接收方各自的下载进度：发送端按人同步，不再取最大值
+  es.addEventListener('relay-download', (e) => {
     const d = JSON.parse(e.data);
     const rec = findRelayRec(d);
     if (!rec) return;
-    rec.frozen = true; // 已定性，别让后续"网络中断"覆盖原因
-    rec.state = 'error';
-    rec.error = (d.byName || '对方') + ' 已关闭接收';
+    rec.progress = rec.progress || {};
+    if (d.by) rec.progress[d.by] = { got: d.got, size: d.size, stopped: false, paused: false };
+    if (['sending', 'waiting', 'downloading'].includes(rec.state)) {
+      rec.state = peerState(rec, peerRows(rec));
+    }
     updateRec(rec, true);
+  });
+
+  // 任一端取消：收件箱移除并中断下载，发送端同步任务状态
+  es.addEventListener('relay-cancel', (e) => {
+    const d = JSON.parse(e.data);
+    const items = S.downloads.filter((x) => x.fid === d.fid);
+    for (const it of items) cancelDownload(it, false);
+    const rec = findRelayRec(d);
+    if (rec) rec.live = false; // 文件已撤回，不能再重新发送
+    if (d.by === S.id) return; // 自己发起的，本地已处理
+    if (rec && !rec.cancelled && rec.state !== 'done') {
+      rec.state = 'cancelled';
+      rec.note = '对方已取消接收，文件已撤回';
+      updateRec(rec, true);
+    }
+    if (items.length || rec) toast('对方已取消传输：' + d.name, 'warn');
+  });
+
+  // 某个接收方停止 / 掉线：只更新它那一行，其它接收方与整体任务不受影响
+  es.addEventListener('relay-download-stop', (e) => {
+    const d = JSON.parse(e.data);
+    const rec = findRelayRec(d);
+    if (!rec || rec.cancelled || rec.state === 'done' || rec.state === 'cancelled') return;
+    rec.progress = rec.progress || {};
+    if (d.by) rec.progress[d.by] = {
+      got: Math.max(d.got || 0, (rec.progress[d.by] || {}).got || 0),
+      size: d.size || rec.size, stopped: !!d.stopped, paused: !d.stopped
+    };
+    const rows = peerRows(rec);
+    const n = rows.filter((r) => r.stopped).length;
+    rec.note = n ? n + ' 台已停止接收' : '';
+    if (['sending', 'waiting', 'downloading'].includes(rec.state)) {
+      rec.state = peerState(rec, rows);
+    }
+    updateRec(rec, true);
+  });
+
+  // 重新发送成功：清掉这些人的拒收 / 进度，重新等待他们下载
+  es.addEventListener('relay-resent', (e) => {
+    const d = JSON.parse(e.data);
+    const rec = findRelayRec(d);
+    if (!rec) return;
+    rec.progress = rec.progress || {};
+    for (const id of d.to || []) delete rec.progress[id];
+    rec.note = '';
+    if (['waiting', 'downloading', 'cancelled', 'done'].includes(rec.state)) {
+      rec.state = peerState(rec, peerRows(rec));
+    }
+    updateRec(rec, true);
+  });
+
+  // 部分接收方关闭接收：文件仍已发给其它人，只提示不判失败
+  es.addEventListener('relay-declined', () => {
+    toast('有设备已关闭接收，本次未发给它', 'warn');
   });
 
   // 中继侧中止（写入失败 / 上传不完整）：如实报错
   es.addEventListener('relay-abort', (e) => {
     const d = JSON.parse(e.data);
     const rec = findRelayRec(d);
-    if (!rec || rec.state === 'done') return;
+    if (!rec || rec.cancelled || rec.state === 'done' || rec.state === 'cancelled') return;
     rec.frozen = true;
     rec.state = 'error';
     rec.error = d.reason === 'receiver-gone' ? '接收方已断开'
@@ -266,13 +324,12 @@ function acceptIncoming(fromId) {
 
 // fid 由服务端权威生成；通知先于上传响应到达时按文件名/状态兜底关联
 function findRelayRec(d) {
-  return S.outbound.find((r) => r.fid === d.fid) ||
-    S.outbound.find((r) => r.via === 'relay' && r.name === d.name && r.state === 'sending');
+  const active = (r) => ['sending', 'waiting', 'downloading'].includes(r.state);
+  return S.outbound.find((r) => r.fid && r.fid === d.fid) ||
+    S.outbound.find((r) => r.name === d.name && active(r));
 }
 
-// 增量应用花名册：只新增/更新真正变化的设备，绝不在 SSE 重连时
-// 无条件关闭仍然在线的 DC/PC（移动端打开文件选择器会触发重连，
-// 旧逻辑会把刚建好的直连全部拆掉，选完文件只能走中继）。
+// 增量应用花名册：只新增/更新真正变化的设备，SSE 重连不重建状态。
 function applyRoster(list) {
   let changed = false;
   const seen = new Set();
@@ -291,17 +348,29 @@ function applyRoster(list) {
   }
   for (const id of [...S.peers.keys()]) {
     if (seen.has(id)) continue;
-    const p = S.peers.get(id);
-    dropActiveIncoming(p);
-    try { if (p.dc) p.dc.close(); } catch (_) { /* ignore */ }
-    try { if (p.pc) p.pc.close(); } catch (_) { /* ignore */ }
-    clearTimeout(p.timer);
     S.peers.delete(id);
     changed = true;
   }
   S.rosterReady = true;
   syncAccept(); // 重连后白名单需要重新上报
-  if (changed) { syncSelection(); renderPeers(); renderInboxProgress(); }
+  if (changed) { syncSelection(); renderPeers(); }
+}
+
+function applyUploadConfig(u) {
+  if (!u) return;
+  if (Number.isFinite(u.chunkSize) && u.chunkSize > 0) CHUNK_UPLOAD_SIZE = u.chunkSize;
+  if (Number.isFinite(u.chunkThreshold) && u.chunkThreshold > 0) CHUNK_UPLOAD_MIN = u.chunkThreshold;
+  if (Number.isFinite(u.chunkRetries) && u.chunkRetries >= 0) CHUNK_RETRIES = u.chunkRetries;
+}
+
+// 页面刚打开就取一次配置，不能等 45 秒后的花名册对账
+async function loadUploadConfig() {
+  try {
+    const r = await fetch('/api/info', { cache: 'no-store' });
+    if (!r.ok) return;
+    const d = await r.json();
+    if (d && d.ok) applyUploadConfig(d.uploadConfig);
+  } catch (_) { /* 离线时保留默认值 */ }
 }
 
 // 兜底对账：SSE 偶发漏事件时（比如名字/在线状态没同步过来），
@@ -314,6 +383,7 @@ async function pullPeers() {
     const d = await r.json();
     if (!d.ok || !Array.isArray(d.roster)) return;
     applyRoster(d.roster);
+    applyUploadConfig(d.uploadConfig);
   } catch (_) { /* 离线时忽略 */ }
 }
 
@@ -328,20 +398,9 @@ function addPeer(info) {
   p = {
     id: info.id, name: info.name, joinedAt: info.joinedAt,
     // 对方允许谁发给他：null = 还没上报，按允许处理
-    allow: info.allow === undefined ? null : info.allow,
-    mode: 'connecting', pc: null, dc: null, active: null,
-    iceQueue: [], timer: null, acks: new Map(), earlyAcks: new Map(), progs: new Map(), declined: new Set(),
-    // 直连自愈用的状态：openWait 等 onopen+pong，negoP 标记本轮协商，
-    // rx 记录接收方真实消费速率（自适应限速用）
-    openWait: null, negoP: null, lastP2P: 0, rtimer: null, rx: null
+    allow: info.allow === undefined ? null : info.allow
   };
   S.peers.set(info.id, p);
-  // 只有 id 较小的一方发起 offer，避免双方同时协商
-  if (typeof RTCPeerConnection === 'undefined') { setMode(p, 'relay'); return p; }
-  if (S.id < info.id) ensureP2P(p);
-  p.timer = setTimeout(() => {
-    if (!p.dc || p.dc.readyState !== 'open') setMode(p, 'relay');
-  }, P2P_TIMEOUT);
   return p;
 }
 
@@ -382,35 +441,24 @@ function syncAccept() {
   }).catch(() => { acceptKey = ''; });
 }
 
-function setMode(p, mode) {
-  if (p.mode === mode) return;
-  p.mode = mode;
-  renderPeers();
-}
-
 function renderPeers() {
   const box = $('#peerList');
   $('#peerCount').textContent = S.peers.size;
   $('#onlineNum').textContent = S.peers.size + 1;
   const peers = [...S.peers.values()].sort((a, b) => a.joinedAt - b.joinedAt);
   if (!peers.length) {
-    box.innerHTML = '<div class="empty small">还没有其他设备接入<br><span>用手机扫左侧二维码，或在另一台电脑打开同一地址</span></div>';
+    box.innerHTML = '<div class="empty small">还没有其他设备接入<br><span>扫描二维码，或在另一台设备打开同一地址</span></div>';
   } else {
     box.innerHTML = peers.map((p) => {
       const h = hueOf(p.id);
       const sel = S.selected.has(p.id);
       const reach = peerAcceptsMe(p);
-      const tags = {
-        p2p: '<span class="tag p2p">直连 · 快</span>',
-        relay: '<span class="tag relay">中继</span>',
-        connecting: '<span class="tag wait">连接中</span>'
-      };
       return '<button class="peer' + (sel ? ' selected' : '') + (reach ? '' : ' muted') +
         '" data-id="' + esc(p.id) + '">' +
         '<span class="avatar" style="background:hsl(' + h + ' 55% 90%);color:hsl(' + h + ' 45% 30%)">' +
         esc(p.name.slice(0, 1).toUpperCase()) + '</span>' +
         '<span class="peer-info"><span class="peer-name">' + esc(p.name) + '</span>' +
-        (reach ? tags[p.mode] : '<span class="tag lock">已关闭接收</span>') + '</span>' +
+        (reach ? '<span class="tag ok">可接收</span>' : '<span class="tag lock">已关闭接收</span>') + '</span>' +
         '<span class="check">' + (sel ? '✓' : '') + '</span></button>';
     }).join('');
     box.querySelectorAll('.peer').forEach((b) => b.addEventListener('click', () => {
@@ -436,11 +484,11 @@ function updateTargetBar() {
     : all ? '发给全部 ' + ok.length + ' 台设备' + tail : '发给 ' + ok.length + ' 台设备' + tail;
   $('#selInfo').textContent = info;
   const hint = ok.length === 0
-    ? (blocked ? '对方已关闭接收，请换一台设备' : '请先在左侧选择接收设备')
+    ? (blocked ? '对方已关闭接收，请换一台设备' : noSelHint)
     : all ? '将发送给所有在线设备' : '将发送给选中的 ' + ok.length + ' 台设备';
   $('#sendHint').textContent = hint;
   $('#textHint').textContent = ok.length === 0
-    ? (blocked ? '对方已关闭接收，请换一台设备' : '请先在左侧选择接收设备')
+    ? (blocked ? '对方已关闭接收，请换一台设备' : noSelHint)
     : all ? '将发给所有在线设备' : '将发给选中的 ' + ok.length + ' 台设备';
 }
 
@@ -458,586 +506,113 @@ $('#selAll').addEventListener('click', () => {
   renderPeers();
 });
 
-// ---------------------------------------------------------------- WebRTC 直连
-function signal(to, data) {
-  return fetch('/api/signal', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ to, from: S.id, data })
-  }).catch(() => { /* 对方可能刚离线 */ });
-}
-
-function newPC(p, initiator) {
-  const pc = new RTCPeerConnection({ iceServers: [], iceCandidatePoolSize: 0 });
-  p.pc = pc;
-  if (initiator) bindDC(p, pc.createDataChannel('lan-flow', { ordered: true }));
-  pc.ondatachannel = (e) => bindDC(p, e.channel);
-  pc.onicecandidate = (e) => {
-    if (e.candidate) signal(p.id, { t: 'ice', c: e.candidate.toJSON() });
-  };
-  pc.onconnectionstatechange = () => {
-    const st = pc.connectionState;
-    if (st === 'connected') { clearTimeout(p.rtimer); return; }
-    // disconnected 多半是链路抖动/切网：给 4 秒恢复窗口，别立刻判死走中继
-    if (st === 'disconnected') {
-      clearTimeout(p.rtimer);
-      const recheck = () => {
-        if (pc.connectionState === 'connected') return;
-        // 移动端文件选择器会让页面进后台：后台期间不判死，回前台再给机会
-        if (typeof document !== 'undefined' && document.hidden) {
-          p.rtimer = setTimeout(recheck, 4000);
-          return;
-        }
-        p.p2pOk = false;
-        setMode(p, 'relay');
-      };
-      p.rtimer = setTimeout(recheck, 4000);
-      return;
-    }
-    if (st === 'failed' || st === 'closed') {
-      clearTimeout(p.rtimer);
-      if (dropActiveIncoming(p)) renderInboxProgress();
-      p.p2pOk = false;
-      if (!p.dc || p.dc.readyState !== 'open') setMode(p, 'relay');
-    }
-  };
-  return pc;
-}
-
-// 彻底拆掉一对 pc/dc，为下一次重新协商让路（不能留半死的连接）
-function cleanupPC(p) {
-  clearInterval(p.pingTimer);
-  clearTimeout(p.rtimer);
-  clearTimeout(p.timer);
-  p.pingTimer = null;
-  p.rtimer = null;
-  p.p2pOk = false;
-  const dc = p.dc, pc = p.pc;
-  p.dc = null;
-  p.pc = null;
-  if (dc) {
-    dc.onopen = dc.onclose = dc.onerror = dc.onmessage = null;
-    try { dc.close(); } catch (_) { /* ignore */ }
-  }
-  if (pc) {
-    pc.onconnectionstatechange = pc.ondatachannel = pc.onicecandidate = null;
-    try { pc.close(); } catch (_) { /* ignore */ }
-  }
-}
-
-// 心跳只在空闲时跑：大文件传输期间 prog/ack 已证明链路双向可达，
-// 暂停 600ms 的 ping 可以减少几百条小包与数据抢 SCTP 队列。
-function startPing(p, dc) {
-  clearInterval(p.pingTimer);
-  p.pingTimer = setInterval(() => {
-    if (dc.readyState !== 'open') { clearInterval(p.pingTimer); return; }
-    try { dc.send(JSON.stringify({ t: 'ping', from: S.id })); } catch (_) { clearInterval(p.pingTimer); }
-  }, 600);
-}
-
-function bindDC(p, dc) {
-  p.dc = dc;
-  dc.binaryType = 'arraybuffer';
-  dc.bufferedAmountLowThreshold = LOW_WATER;
-  dc.onopen = () => {
-    clearTimeout(p.timer);
-    // 单条消息上限按 SCTP 协商值自适应：Chromium 之间可协商到 256KB，
-    // 突破旧固定 64KB 的限制，块数和开销直接降 4 倍
-    const max = dc.maxMessageSize || CHUNK;
-    p.chunk = Math.max(16384, Math.min(256 * 1024, max));
-    // 数据通道可能显示 open 但数据实际送不到（WKWebView 等 WebView 的已知问题），
-    // 直接按 open 就当直连会造成"秒100%假成功/文件损坏/无接收进度"。
-    // 先探测：ping→pong 收到才认定 P2P 真正可用，否则保持中继模式。
-    p.p2pOk = false;
-    // 自愈重试期间别把"中继"闪成"连接中"，连上了再由 pong 改回直连
-    if (p.mode !== 'relay') setMode(p, 'connecting');
-    startPing(p, dc);
-    setTimeout(() => {
-      clearInterval(p.pingTimer);
-      if (!p.p2pOk && p.mode !== 'relay') setMode(p, 'relay');
-    }, 5000);
-  };
-  dc.onclose = () => {
-    clearInterval(p.pingTimer);
-    if (dropActiveIncoming(p)) renderInboxProgress();
-    // 连接关闭：立即让所有等待的回执失败，触发中继降级，不必等超时
-    if (p.acks) {
-      for (const [, w] of p.acks) { clearInterval(w.timer); w.resolve({ ok: false, reason: '连接断开' }); }
-      p.acks.clear();
-    }
-    if (p.progs) p.progs.clear();
-    // ACK 可能刚好在 close 前后到达：留一个宽限期给 waitAck 消费
-    if (p.earlyAcks) {
-      const pending = p.earlyAcks;
-      setTimeout(() => { if (p.earlyAcks === pending) pending.clear(); }, 5000);
-    }
-    p.p2pOk = false;
-    settleOpen(p, false);
-    setMode(p, 'relay');
-  };
-  // onerror 只说明传输层报过错，通道可能还活着：绝不丢弃进行中的接收，
-  // 也不因此判定直连不可用（曾导致一次偶发报错就永久中继）
-  dc.onerror = () => {
-    if (dc.readyState === 'open') return;
-    p.p2pOk = false;
-    setMode(p, 'relay');
-  };
-  dc.onmessage = (e) => handleData(p, e.data);
-}
-
-async function createOffer(p) {
-  try {
-    const pc = newPC(p, true);
-    await pc.setLocalDescription(await pc.createOffer());
-    signal(p.id, { t: 'offer', sdp: pc.localDescription });
-  } catch (_) {
-    settleOpen(p, false);
-    setMode(p, 'relay');
-  }
-}
-
-async function flushIce(p, pc) {
-  const q = p.iceQueue.splice(0);
-  for (const c of q) {
-    try { await pc.addIceCandidate(c); } catch (_) { /* ignore */ }
-  }
-}
-
-async function handleSignal(from, data) {
-  let p = S.peers.get(from);
-  if (!p) {
-    p = addPeer({ id: from, name: '设备', joinedAt: Date.now() });
-    syncSelection();
-    renderPeers();
-  }
-  try {
-    if (data.t === 'need-offer') {
-      // 大 id 一方不能主动协商，只能请小 id 一方重新发 offer
-      if (S.id < from) ensureP2P(p);
-      return;
-    }
-    if (data.t === 'offer') {
-      // 已经有活着的数据通道：双方在抢着协商（glare），忽略这份 offer
-      if (p.dc && p.dc.readyState === 'open' && p.p2pOk) return;
-      const pc = (p.pc && p.pc.signalingState !== 'closed') ? p.pc : newPC(p, false);
-      await pc.setRemoteDescription(data.sdp);
-      await flushIce(p, pc);
-      await pc.setLocalDescription(await pc.createAnswer());
-      signal(from, { t: 'answer', sdp: pc.localDescription });
-    } else if (data.t === 'answer') {
-      if (p.pc && p.pc.signalingState === 'have-local-offer') {
-        await p.pc.setRemoteDescription(data.sdp);
-        await flushIce(p, p.pc);
-      }
-    } else if (data.t === 'ice') {
-      if (p.pc && p.pc.remoteDescription) {
-        try { await p.pc.addIceCandidate(data.c); } catch (_) { /* ignore */ }
-      } else p.iceQueue.push(data.c);
-    }
-  } catch (_) {
-    settleOpen(p, false);
-    setMode(p, 'relay');
-  }
-}
-
-function dcSafeSend(dc, data) {
-  if (dc && dc.readyState === 'open') { dc.send(data); return true; }
-  return false;
-}
-
-function waitDrain(dc) {
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      dc.removeEventListener('bufferedamountlow', finish);
-      clearTimeout(timer);
-      resolve();
-    };
-    dc.addEventListener('bufferedamountlow', finish, { once: true });
-    const timer = setTimeout(finish, 16);
-  });
-}
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-// 等本地发送缓冲真正排空（= 对端把队列吃完了）。
-// 判死条件不是"花了多久"，而是"接收方的已收字节长时间不涨"——
-// 慢链路只是慢，不该被当成失败。
-function waitFlush(dc, p, stallMs) {
-  // 兼容旧调用：waitFlush(dc, 8000)
-  if (typeof p === 'number') { stallMs = p; p = null; }
-  if (!stallMs) stallMs = 90000;
-  return new Promise((resolve) => {
-    let last = dc.bufferedAmount;
-    let lastLive = Date.now();
-    const tick = () => {
-      if (dc.readyState !== 'open') return resolve(false);
-      const now = dc.bufferedAmount;
-      if (now <= 0) return resolve(true);
-      if (now < last || (p && p.rx && Date.now() - p.rx.at < 1500)) {
-        last = now;
-        lastLive = Date.now();
-      }
-      if (Date.now() - lastLive > stallMs) return resolve(false);
-      setTimeout(tick, 150);
-    };
-    if (dc.bufferedAmount <= 0) return resolve(true);
-    setTimeout(tick, 120);
-  });
-}
-
-// 等接收方回执（ok + 已收字节数），超时按失败处理。
-// 先消费 earlyAcks：大文件 end 的回执可能早于等待者注册。
-function waitAck(p, fid, ms) {
-  return new Promise((resolve) => {
-    const early = p.earlyAcks && p.earlyAcks.get(fid);
-    if (early) { p.earlyAcks.delete(fid); resolve(early); return; }
-    const waiter = { resolve, timer: null, lastLive: Date.now() };
-    const done = (result) => {
-      clearInterval(waiter.timer);
-      if (p.acks.get(fid) === waiter) p.acks.delete(fid);
-      resolve(result);
-    };
-    waiter.done = done;
-    // 大文件不能按固定时长判死：只要接收方的 prog 还在增长就继续等，
-    // 只有"连续 ms 毫秒没有任何进展"才算失败（bufferedAmount 在部分 WebView 恒 0）。
-    waiter.timer = setInterval(() => {
-      // 后台标签页/系统休眠时 JS 被冻结，不能据此判死
-      if (typeof document !== 'undefined' && document.hidden) { waiter.lastLive = Date.now(); return; }
-      if (Date.now() - waiter.lastLive > ms) done({ ok: false, reason: '回执超时' });
-    }, 1000);
-    p.acks.set(fid, waiter);
-  });
-}
-
-// 通道还开着、但之前被判成中继的设备：发文件前快速 ping 一次，
-// 能通就继续走直连——避免"失败过一次就永远中继"
-function probeP2P(p, ms = 1500) {
-  const dc = p.dc;
-  if (!dc || dc.readyState !== 'open') return Promise.resolve(false);
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = (ok) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      p.probe = null;
-      if (ok) { p.p2pOk = true; setMode(p, 'p2p'); } else { p.p2pOk = false; }
-      resolve(ok);
-    };
-    const timer = setTimeout(() => finish(false), ms);
-    p.probe = finish;
-    try { dcSafeSend(dc, JSON.stringify({ t: 'ping', from: S.id, probe: 1 })); } catch (_) { finish(false); }
-  });
-}
-
-// ---------------------------------------------------------------- 直连自愈
-// 老实现只在 addPeer 时协商一次：一旦第一次没连上、或者中途 dc 断过一次，
-// 这台设备在这次会话里就永远走中继了。这是"全部中继"的根因。
-// 现在改成：任何时刻都能重新协商，直到直连真的建立起来（或确实不可达）。
-
-function settleOpen(p, ok) {
-  const w = p.openWait;
-  if (!w) return;
-  p.openWait = null;
-  clearTimeout(w.timer);
-  w.resolve(!!ok);
-}
-
-function waitOpen(p, ms) {
-  settleOpen(p, false);
-  return new Promise((resolve) => {
-    const w = { resolve };
-    w.timer = setTimeout(() => {
-      if (p.openWait !== w) return;
-      p.openWait = null;
-      // 超时也可能只是 pong 没回来，但通道其实活着：这种情况仍算可用
-      resolve(!!(p.p2pOk && p.dc && p.dc.readyState === 'open'));
-    }, ms);
-    p.openWait = w;
-  });
-}
-
-// 确保与某台设备有一条可用的直连；必要时重新协商
-async function ensureP2P(p, ms = 6000) {
-  if (!p || typeof RTCPeerConnection === 'undefined') return false;
-  // 正在收文件时不动通道，否则会丢掉半截接收
-  if (p.active) return !!(p.dc && p.dc.readyState === 'open' && p.p2pOk);
-  if (!S.peers.has(p.id)) return false;
-
-  const dc = p.dc;
-  if (dc && dc.readyState === 'open') {
-    if (p.p2pOk) return true;
-    return probeP2P(p, 1500);
-  }
-  if (p.negoP) return p.negoP; // 同一轮协商进行中，复用
-
-  p.lastP2P = Date.now();
-  const wait = waitOpen(p, ms);
-  p.negoP = wait.then((ok) => { p.negoP = null; return ok; }, () => { p.negoP = null; return false; });
-  cleanupPC(p);
-  if (p.mode !== 'relay') setMode(p, 'connecting');
-  if (S.id < p.id) createOffer(p);
-  else signal(p.id, { t: 'need-offer' });
-  return p.negoP;
-}
-
-// 后台自愈：中继模式的设备隔 20 秒再试一次协商，网络恢复后自动回到直连
-setInterval(() => {
-  if (document.hidden || !S.peers.size) return;
-  for (const p of S.peers.values()) {
-    if (p.mode === 'p2p' || p.active || p.negoP) continue;
-    if (!S.selected.has(p.id)) continue;
-    if (Date.now() - (p.lastP2P || 0) < 20000) continue;
-    ensureP2P(p, 5000).catch(() => { /* ignore */ });
-  }
-}, 15000);
-
-// 大文件边收边合并成 Blob：移动端内存里堆几百 MB 的 ArrayBuffer 很容易被系统杀掉标签页，
-// 而 Blob 在 Chromium 里会落盘，堆占用只保留最后一段
-const COMPACT_AT = (IS_MOBILE ? 20 : 32) * 1024 * 1024;
-function pushChunk(t, chunk) {
-  t.chunks.push(chunk);
-  t.got += chunk.byteLength;
-  t.lastGotAt = Date.now();
-  t.pending = (t.pending || 0) + chunk.byteLength;
-  if (t.pending >= COMPACT_AT) {
-    try {
-      t.parts = t.parts || [];
-      t.parts.push(new Blob(t.chunks, { type: t.meta.mime || '' }));
-      t.chunks = [];
-      t.pending = 0;
-    } catch (_) { /* 合并失败就继续攒着，不影响接收 */ }
-  }
-}
-
-function blobOf(t, mime) {
-  const parts = t.parts && t.parts.length ? [...t.parts, ...t.chunks] : t.chunks;
-  t.parts = null;
-  t.chunks = [];
-  // 只有一个 Blob 且类型一致时直接复用，300MB 文件可省掉最后一次全量复制
-  if (parts.length === 1 && parts[0] instanceof Blob && (!mime || parts[0].type === mime)) return parts[0];
-  return new Blob(parts, { type: mime });
-}
-
-// ---------------------------------------------------------------- 接收到的数据
-function handleData(p, data) {
-  if (typeof data === 'string') {
-    let msg;
-    try { msg = JSON.parse(data); } catch (_) { return; }
-    if (msg.t === 'ping') {
-      // 直连可用性探测：能回 pong 说明数据通道真的双向可达
-      try { dcSafeSend(p.dc, JSON.stringify({ t: 'pong', to: msg.from })); } catch (_) { /* ignore */ }
-      return;
-    }
-    if (msg.t === 'pong' && (!msg.to || msg.to === S.id)) {
-      p.p2pOk = true;
-      clearInterval(p.pingTimer);
-      setMode(p, 'p2p');
-      settleOpen(p, true); // 重新协商完成：open + 双向可达才算直连成立
-      if (p.probe) { p.probe(true); return; } // 发包前的探活回执
-      return;
-    }
-    if (msg.t === 'ack') {
-      // 接收方确认：解决发送方 dc.send() 假成功（数据堆在缓冲、对端其实没收到）
-      const result = { ok: !!msg.ok, got: typeof msg.got === 'number' ? msg.got : undefined };
-      const waiter = p.acks && p.acks.get(msg.fid);
-      if (waiter) {
-        if (waiter.done) waiter.done(result);
-        else { p.acks.delete(msg.fid); clearTimeout(waiter.timer); waiter.resolve(result); }
-      } else if (p.earlyAcks) {
-        // 大文件：end 的回执可能早于 waitFlush 完成，先存着，等等待者注册时消费
-        p.earlyAcks.set(msg.fid, result);
-        setTimeout(() => { if (p.earlyAcks.get(msg.fid) === result) p.earlyAcks.delete(msg.fid); }, 60000);
-      }
-      return;
-    }
-    if (msg.t === 'prog') {
-      // 接收方真实收到字节数回执：发送端进度以对端实测为准，
-      // WKWebView 下 bufferedAmount 疑似恒 0，本地进度会假满，必须由接收方驱动
-      const r = p.progs && p.progs.get(msg.fid);
-      if (typeof msg.got === 'number') {
-        // 顺带算出接收方的真实消费速率：发送节奏按它来定，慢就慢慢传
-        const now = Date.now();
-        const rx = p.rx || (p.rx = { got: 0, at: now, rate: 0 });
-        const dt = now - rx.at;
-        const dv = msg.got - rx.got;
-        if (rx.got > 0 && dt > 60 && dv >= 0) {
-          const inst = dv / (dt / 1000);
-          rx.rate = rx.rate > 0 ? rx.rate * 0.6 + inst * 0.4 : inst;
-        }
-        rx.got = msg.got;
-        rx.at = now;
-      }
-      // 接收方还在推进：刷新 ACK 等待的活跃时间，避免大文件被固定超时误判
-      const waiter = p.acks && p.acks.get(msg.fid);
-      if (waiter) waiter.lastLive = Date.now();
-      if (r && typeof msg.got === 'number' && msg.got > r.sent) {
-        r.sent = Math.min(msg.got, Math.floor(r.size * 0.96));
-        updateRec(r);
-      }
-      return;
-    }
-    if (msg.t === 'declined') {
-      // 接收方明确拒收（不在他的接收列表里）：通知发送流程立刻停手
-      if (p.declined) p.declined.add(msg.fid);
-      return;
-    }
-    if (msg.t === 'meta') {
-      // 兜底校验：没被我选中的设备不能往我这儿推文件
-      if (!acceptIncoming(msg.from)) {
-        try { dcSafeSend(p.dc, JSON.stringify({ t: 'declined', fid: msg.fid })); } catch (_) { /* ignore */ }
-        return;
-      }
-      const t = {
-        meta: msg, chunks: [], got: 0, start: Date.now(), lastGotAt: Date.now(),
-        lastProg: 0, lastProgAt: 0,
-        fromName: msg.fromName || '某台设备'
-      };
-      S.incoming.set(msg.fid, t);
-      p.active = t;
-      renderInboxProgress();
-    } else if (msg.t === 'end' || msg.t === 'abort') {
-      const t = p.active;
-      if (!t) {
-        // 没收到 meta 就收到 end（或 meta 丢失）：必须回执失败，
-        // 否则发送方要等满超时才知道降级，表现为"秒100%然后卡住"。
-        if (msg.t === 'end') { try { dcSafeSend(p.dc, JSON.stringify({ t: 'ack', fid: msg.fid, ok: false, got: 0 })); } catch (_) { /* ignore */ } }
-        return;
-      }
-      p.active = null;
-      S.incoming.delete(t.meta.fid);
-      if (msg.t === 'end') {
-        // 关键：立即用 got 计数判定完整性并回执，绝不等 Blob 组装——
-        // 组装 300MB 可能数秒，曾导致发送方 ACK 超时误判降级重发 → web 收到两个文件
-        const intact = !t.meta.size || t.got === t.meta.size;
-        try { dcSafeSend(p.dc, JSON.stringify({ t: 'ack', fid: t.meta.fid, ok: intact, got: t.got })); } catch (_) { /* ignore */ }
-        if (!intact) {
-          toast('文件不完整，传输中断：' + t.meta.name, 'warn');
-          renderInboxProgress();
-          return;
-        }
-        const mime = t.meta.mime || 'application/octet-stream';
-        let blob;
-        try {
-          blob = blobOf(t, mime);
-        } catch (_) {
-          // 内存不足导致组装失败：别静默卡住，明确告诉用户
-          toast('内存不足，无法保存：' + t.meta.name, 'warn');
-          renderInboxProgress();
-          return;
-        }
-        // Blob 组装后的二次校验（理论上与 got 一致；不一致提示但不影响已回的 ack）
-        if (t.meta.size && blob.size !== t.meta.size) {
-          toast('文件不完整，传输中断：' + t.meta.name, 'warn');
-          renderInboxProgress();
-          return;
-        }
-        // 移动端直接持有 File，供系统分享/保存到「文件」使用
-        const rec = {
-          name: t.meta.name, size: t.meta.size, url: URL.createObjectURL(blob),
-          download: t.meta.name, fromName: t.fromName, via: 'p2p', time: fmtTime(),
-          file: new File([blob], t.meta.name, { type: mime })
-        };
-        addDownload(rec);
-        toast('收到文件：' + t.meta.name, 'good');
-      }
-      renderInboxProgress();
-    }
-    return;
-  }
-  const t = p.active;
-  if (!t) return;
-  const buf = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer || data);
-  pushChunk(t, buf);
-  // 进度回执节流：每 ~2MB 或每 500ms 上报一次真实接收量，
-  // 让发送端进度条反映对端实际收到多少（而不是本地塞了多少缓冲）
-  if (t.got - t.lastProg >= 2 * 1024 * 1024 || Date.now() - t.lastProgAt > 500) {
-    t.lastProg = t.got; t.lastProgAt = Date.now();
-    try { dcSafeSend(p.dc, JSON.stringify({ t: 'prog', fid: t.meta.fid, got: t.got })); } catch (_) { /* ignore */ }
-    renderInboxProgress();
-  }
-}
-
-let lastInboxPaint = 0;
-let lastInboxKey = '';
-function renderInboxProgress() {
-  const box = $('#inboxProgress');
-  const list = [...S.incoming.values()];
-  // 仅当进行中的文件集合变化（新文件 / 完成 / 中断）才立即渲染，chunks 期间按 100ms 节流
-  const key = list.map((t) => t.meta.fid).join('|');
-  const now = performance.now();
-  if (key === lastInboxKey && now - lastInboxPaint < 100) return;
-  lastInboxKey = key;
-  lastInboxPaint = now;
-  box.innerHTML = list.map((t) => {
-    const pct = t.meta.size ? Math.min(100, t.got / t.meta.size * 100) : 0;
-    return '<div class="task"><div class="task-icon in">↓</div><div class="task-main">' +
-      '<div class="task-top"><span class="task-name">' + esc(t.meta.name) + '</span>' +
-      '<span class="task-state">接收中 ' + pct.toFixed(0) + '%</span></div>' +
-      '<div class="task-meta">' + esc(t.fromName) + ' → 我 · ' + (t.via === 'relay' ? '中继' : '直连') + ' · ' + fmtSize(t.got) + ' / ' + fmtSize(t.meta.size) + '</div>' +
-      '<div class="bar"><i style="width:' + pct + '%"></i></div></div></div>';
-  }).join('');
-  box.style.display = list.length ? '' : 'none';
-}
-
-// 丢掉某台设备未完成的接收条目（连接断开 / 被降级重发取代时）
-function dropActiveIncoming(p) {
-  if (!p || !p.active) return false;
-  S.incoming.delete(p.active.meta.fid);
-  p.active = null;
-  return true;
-}
-
-// dc 有时会"假 open"：既不报错也收不到数据，close 事件也不来。
-// 超时无新字节的直连条目直接清掉，顺便把该设备标记为不可直连，后续直接走中继。
-// 注意：页面在后台/被冻结时不能判死（JS 停了当然收不到字节），切回前台会重置计时。
-function dropStaleIncoming() {
-  if (document.hidden) return;
-  const now = Date.now();
-  let changed = false;
-  for (const [fid, t] of [...S.incoming]) {
-    if (t.via === 'relay') continue; // 中继有自己的失败路径，这里不判死
-    if (now - (t.lastGotAt || t.start) < 45000) continue;
-    S.incoming.delete(fid);
-    for (const p of S.peers.values()) {
-      if (p.active === t) { p.active = null; p.p2pOk = false; setMode(p, 'relay'); }
-    }
-    changed = true;
-  }
-  if (changed) renderInboxProgress();
-}
-setInterval(dropStaleIncoming, 10000);
-
-// ---------------------------------------------------------------- 下载列表
+// ---------------------------------------------------------------- 收件箱 / 下载
 function addDownload(d) {
   S.downloads.unshift(d);
   renderDownloads();
-  if (!S.autoDownload) return;
-  if (IS_MOBILE) {
-    // 移动端静默 a.click() 会被浏览器拦截；改由用户点保存条触发
-    S.saveQueue.push(d);
-    renderSaveDock();
-  } else {
-    triggerDownload(d);
-  }
+  if (S.autoDownload) startDownload(d, true);
 }
 
-function makeFile(d) {
-  if (d.file) return d.file;
-  if (d.blob) return new File([d.blob], d.download || d.name, { type: d.blob.type || 'application/octet-stream' });
-  return null;
+// 流式取文件：每 8MB 合并成 Blob；暂停后按 Range 从已下载字节接着取
+async function fetchBlob(d, onProgress, signal) {
+  const start = d.got || 0;
+  const res = await fetch(d.url, { signal, headers: start ? { Range: 'bytes=' + start + '-' } : undefined });
+  if (!res.ok) throw new Error('下载失败 HTTP ' + res.status);
+  if (start && (res.status !== 206 || !res.body)) throw new Error('下载失败：中继不支持续传');
+  if (!res.body) {
+    const blob = await res.blob();
+    onProgress(blob.size);
+    return blob;
+  }
+  d.parts = d.parts || []; d.chunks = d.chunks || [];
+  const reader = res.body.getReader();
+  let pending = 0, got = start;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    d.chunks.push(value);
+    got += value.byteLength;
+    pending += value.byteLength;
+    if (pending >= 8 * 1024 * 1024) {
+      d.parts.push(new Blob(d.chunks)); d.chunks = []; pending = 0;
+    }
+    onProgress(got);
+  }
+  return new Blob([...d.parts, ...d.chunks], { type: res.headers.get('Content-Type') || '' });
+}
+
+// auto = 备好文件后自动保存；移动端走保存条，保证系统分享发生在用户手势里
+async function startDownload(d, auto, resume = false) {
+  if (d.state === 'loading') return;
+  const ctl = new AbortController();
+  d.ctl = ctl;
+  d.state = 'loading';
+  if (!resume) { d.got = 0; d.parts = []; d.chunks = []; }
+  d.speed = 0; d.error = '';
+  let lastBytes = d.got || 0, lastAt = performance.now(), lastPaint = 0;
+  renderDownloads();
+  try {
+    const blob = await fetchBlob(d, (got) => {
+      d.got = got;
+      const now = performance.now();
+      const dt = (now - lastAt) / 1000;
+      if (dt > 0.3) { d.speed = (got - lastBytes) / dt; lastBytes = got; lastAt = now; }
+      if (now - lastPaint > 120) { lastPaint = now; renderDownloads(); }
+    }, ctl.signal);
+    if (d.url.startsWith('blob:')) URL.revokeObjectURL(d.url);
+    d.file = new File([blob], d.download || d.name, { type: blob.type || 'application/octet-stream' });
+    d.url = URL.createObjectURL(blob);
+    d.state = 'ready'; d.parts = []; d.chunks = [];
+  } catch (e) {
+    if (ctl.signal.aborted) return; // 暂停或关闭：状态已由调用方处理
+    // 服务端撤回 / 连接被切断：文件已不可用，直接移除，别留个"重试"假象
+    if (!/^下载失败 HTTP|^下载失败：/.test(e.message || '')) {
+      cancelDownload(d, false);
+      toast('传输已中断：' + d.name, 'warn');
+      return;
+    }
+    d.state = 'error';
+    d.error = e.message;
+  }
+  d.ctl = null;
+  renderDownloads();
+  if (d.state !== 'ready' || !auto) return;
+  if (IS_MOBILE) { S.saveQueue.push(d); renderSaveDock(); }
+  else triggerDownload(d);
+}
+
+// 暂停：只断本地下载，保留条目与已下载分片，点「继续」从断点接着取
+function pauseDownload(d) {
+  if (d.ctl) d.ctl.abort();
+  d.ctl = null;
+  d.state = 'paused';
+  renderDownloads();
+  toast('已暂停：' + d.name);
+}
+
+// 直接关闭并拒收：本地 abort + 通知服务端只停自己；发送方撤回才会影响其它端
+function cancelDownload(d, notify = true) {
+  if (!d) return;
+  if (d.ctl) d.ctl.abort();
+  d.parts = []; d.chunks = [];
+  if (d.url.startsWith('blob:')) URL.revokeObjectURL(d.url);
+  S.downloads = S.downloads.filter((x) => x !== d);
+  S.saveQueue = S.saveQueue.filter((x) => x !== d);
+  renderSaveDock();
+  renderDownloads();
+  // 直接关闭=拒收：无论是否已下完都告知服务端，刷新后不再回到收件箱
+  if (notify) {
+    revokeRelay(d);
+    toast('已关闭并拒收：' + d.name);
+  }
 }
 
 // 用户手势中触发：移动端优先系统分享（iOS「存储到文件」/ Android 保存到下载），桌面直接下载
 function triggerDownload(d) {
-  const file = makeFile(d);
-  if (IS_MOBILE && file && navigator.share && navigator.canShare) {
+  if (IS_MOBILE && d.file && navigator.share && navigator.canShare) {
     try {
-      if (navigator.canShare({ files: [file] })) {
-        navigator.share({ files: [file], title: d.name }).catch(() => { /* 用户取消 */ });
+      if (navigator.canShare({ files: [d.file] })) {
+        navigator.share({ files: [d.file], title: d.name }).catch(() => { /* 用户取消 */ });
         return;
       }
     } catch (_) { /* 不支持则回退 */ }
@@ -1066,10 +641,12 @@ function renderSaveDock() {
     renderSaveDock();
   });
   dock.querySelector('.sd-skip').addEventListener('click', () => {
-    S.saveQueue.shift();
+    S.saveQueue.pop();
     renderSaveDock();
   });
 }
+
+const extOf = (name) => (name.split('.').pop() || 'FILE').slice(0, 4).toUpperCase();
 
 function renderDownloads() {
   const box = $('#inboxList');
@@ -1077,16 +654,40 @@ function renderDownloads() {
     box.innerHTML = '<div class="empty small">还没有收到文件<br><span>其他设备发来的文件会出现在这里</span></div>';
     return;
   }
-  box.innerHTML = S.downloads.map((d, i) =>
-    '<div class="file-card">' +
-    '<span class="file-icon">' + esc((d.name.split('.').pop() || 'FILE').slice(0, 4).toUpperCase()) + '</span>' +
-    '<span class="file-info"><span class="file-name">' + esc(d.name) + '</span>' +
-    '<span class="file-sub">' + fmtSize(d.size) + ' · ' + esc(d.fromName) + ' → 我 · ' + esc(d.time) +
-    ' · <em class="' + d.via + '">' + (d.via === 'p2p' ? '直连' : '中继') + '</em></span></span>' +
-    '<button class="dl" data-i="' + i + '">' + (IS_MOBILE ? '保存' : '下载') + '</button></div>'
-  ).join('');
+  box.innerHTML = S.downloads.map((d, i) => {
+    const busy = d.state === 'loading';
+    const failed = d.state === 'error';
+    const paused = d.state === 'paused';
+    const pct = pctOf(d.got || 0, d.size);
+    const text = busy ? '下载中 ' + pct + '% · ' + fmtSize(d.got) + ' / ' + fmtSize(d.size) +
+      (d.speed ? ' · ' + fmtSpeed(d.speed) : '')
+      : paused ? '已暂停 ' + pct + '% · ' + fmtSize(d.got) + ' / ' + fmtSize(d.size)
+        : esc(d.error);
+    const progress = (busy || failed || paused)
+      ? '<div class="file-progress"><div class="bar' + (paused ? ' paused' : '') +
+        '"><i style="width:' + pct + '%"></i></div>' +
+        '<span class="file-progress-text">' + text + '</span></div>'
+      : '';
+    return '<div class="file-card">' +
+      '<span class="file-icon">' + esc(extOf(d.name)) + '</span>' +
+      '<div class="file-info"><div class="file-name">' + esc(d.name) + '</div>' +
+      '<div class="file-sub">' + fmtSize(d.size) + ' · 来自 ' + esc(d.fromName) + ' · ' + esc(d.time) + '</div>' +
+      progress + '</div>' +
+      '<div class="file-actions">' +
+      '<button class="dl" data-i="' + i + '">' +
+      (busy ? '暂停' : paused ? '继续' : failed ? '重试' : (IS_MOBILE ? '保存' : '下载')) + '</button>' +
+      '<button class="file-remove" data-remove="' + i + '" title="直接关闭并拒收">×</button>' +
+      '</div></div>';
+  }).join('');
   box.querySelectorAll('.dl').forEach((b) => b.addEventListener('click', () => {
-    triggerDownload(S.downloads[Number(b.dataset.i)]);
+    const d = S.downloads[Number(b.dataset.i)];
+    if (d.state === 'loading') pauseDownload(d);
+    else if (d.state === 'paused') startDownload(d, true, true);
+    else if (d.state === 'ready') triggerDownload(d);
+    else startDownload(d, true);
+  }));
+  box.querySelectorAll('.file-remove').forEach((b) => b.addEventListener('click', () => {
+    cancelDownload(S.downloads[Number(b.dataset.remove)]);
   }));
 }
 
@@ -1136,7 +737,7 @@ function fallbackCopy(text) {
 function noTargetMsg() {
   const sel = [...S.selected].filter((id) => S.peers.has(id));
   if (sel.length && !sel.some((id) => peerAcceptsMe(S.peers.get(id)))) return '对方已关闭接收，发不出去';
-  return '请先在左侧选择接收设备';
+  return noSelHint;
 }
 
 async function sendText() {
@@ -1173,16 +774,22 @@ function addOutbound(rec) {
   const el = document.createElement('div');
   el.className = 'task';
   el.innerHTML = '<div class="task-icon out">↑</div><div class="task-main">' +
-    '<div class="task-top"><span class="task-name"></span><span class="task-state"></span></div>' +
-    '<div class="task-meta"></div><div class="bar"><i></i></div></div>' +
+    '<div class="task-top"><span class="task-name"></span><span class="task-state"></span>' +
+    '<button class="task-resend" hidden>重新发送</button>' +
+    '<button class="task-retry" hidden>重试</button></div>' +
+    '<div class="task-meta"></div><div class="bar"><i></i></div>' +
+    '<div class="bar rx" hidden><i></i></div><div class="rx-list"></div></div>' +
     '<button class="task-cancel" title="取消">×</button>';
   el.querySelector('.task-name').textContent = rec.name;
   rec.el = el;
+  rec.progress = rec.progress || {};
   rec.lastPaint = 0;
   rec.lastBytes = 0;
   rec.lastTick = performance.now();
   rec.speed = 0;
   el.querySelector('.task-cancel').addEventListener('click', () => cancelRec(rec));
+  el.querySelector('.task-resend').addEventListener('click', () => resendRelay(rec));
+  el.querySelector('.task-retry').addEventListener('click', () => retryUpload(rec));
   $('#transferList').prepend(el);
   $('#transferCount').textContent = S.outbound.length + 1;
   S.outbound.push(rec);
@@ -1193,9 +800,75 @@ function addOutbound(rec) {
 
 function cancelRec(rec) {
   rec.cancelled = true;
+  rec.live = false;
   rec.state = 'cancelled';
-  if (rec.xhr) { try { rec.xhr.abort(); } catch (_) { /* ignore */ } }
+  clearTimeout(rec.chunkTimer);
+  // 先让服务端掐断在途上传 / 撤回已落盘文件，再断本地连接，避免撤回找不到目标
+  // 上传响应可能还没回来（文件其实已落盘），用文件名兜底一起撤回
+  revokeRelay(rec).then(() => {
+    if (rec.xhr) { try { rec.xhr.abort(); } catch (_) { /* ignore */ } rec.xhr = null; }
+  });
   updateRec(rec, true);
+  toast('已取消发送：' + rec.name);
+}
+
+// 上传失败后重试：复用已选文件，不必重新走文件选择器（移动端尤其重要）
+function retryUpload(rec) {
+  if (!rec.file || rec.state !== 'error') return;
+  // 服务端已丢弃旧会话就从头再来；普通网络中断保留已完成分片
+  const restart = !!rec.frozen;
+  if (restart) { rec.chunkState = null; rec.fid = ''; }
+  rec.state = 'sending'; rec.error = ''; rec.frozen = false;
+  updateRec(rec, true);
+  sendRelay(rec.file, rec.to || '*', rec).catch(() => {});
+}
+
+// 文件还在中继上：把误取消 / 离线的接收方重新加回本次传输
+async function resendRelay(rec) {
+  const need = (rec.toIds || []).filter((id) => {
+    const p = (rec.progress || {})[id];
+    return !p || p.stopped || p.paused || p.got < (p.size || rec.size);
+  });
+  try {
+    const r = await fetch('/api/relay/resend', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fid: rec.fid, by: S.id, to: need.length ? need : rec.toIds })
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || '中继文件已过期');
+    toast((data.sent || []).length ? '已重新发送给 ' + data.sent.length + ' 台设备'
+      : '已重新开放，对方刷新后可在收件箱看到');
+  } catch (err) {
+    toast('重新发送失败：' + err.message, 'warn');
+  }
+}
+
+// 任一端都可撤回：服务端删文件、断开所有下载连接并广播；落盘竞态时重试一次
+function revokeRelay(d) {
+  const post = () => fetch('/api/relay/cancel', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fid: d.fid, name: d.name, by: S.id })
+  }).then((r) => r.ok).catch(() => false);
+  return post().then((ok) => ok || new Promise((r) => setTimeout(() => r(post()), 300)));
+}
+
+// 每个接收方一份进度；多人时不再用"最快的那个人"代表整体
+function peerRows(rec) {
+  return (rec.toIds || []).map((id) => {
+    const p = (rec.progress || {})[id] || {};
+    const size = p.size || rec.size;
+    const got = Math.min(size, p.got || 0);
+    return { name: S.peers.get(id)?.name || id.slice(0, 6), size, got,
+      pct: pctOf(got, size), stopped: !!p.stopped, paused: !!p.paused };
+  });
+}
+
+function peerState(rec, rows) {
+  if (!rows.length) return 'waiting';
+  if (rows.every((r) => r.size > 0 && r.got >= r.size)) return 'done';
+  if (rows.some((r) => r.got > 0 && !r.stopped && !r.paused)) return 'downloading';
+  // 全部停止 / 暂停时文件仍在服务器：保持可撤回状态，别把整个任务判成已取消
+  return 'waiting';
 }
 
 function updateRec(rec, force) {
@@ -1204,25 +877,53 @@ function updateRec(rec, force) {
   if (!force && now - rec.lastPaint < 40) return;
   const dt = (now - rec.lastTick) / 1000;
   if (dt > 0.25) {
-    rec.speed = (rec.sent - rec.lastBytes) / dt;
+    rec.speed = Math.max(0, (rec.sent - rec.lastBytes) / dt);
     rec.lastBytes = rec.sent;
     rec.lastTick = now;
   }
   rec.lastPaint = now;
-  const pct = rec.size ? Math.min(100, rec.sent / rec.size * 100) : 0;
-  const q = (s) => rec.el.querySelector(s);
+  const pct = pctOf(rec.sent, rec.size);
+  const rows = peerRows(rec);
+  const many = rows.length > 1;
+  const doneN = rows.filter((r) => r.size > 0 && r.got >= r.size).length;
+  const activeRows = rows.filter((r) => !r.stopped && !r.paused && r.got < r.size);
+  const slowPct = activeRows.length ? Math.min(...activeRows.map((r) => Number(r.pct))) : null;
   const labels = {
-    sending: rec.via === 'relay' ? '上传到服务器 ' + pct.toFixed(0) + '%' : '直连发送 ' + pct.toFixed(0) + '%',
-    done: '已完成', error: '失败', cancelled: '已取消', retry: '切换中继…'
+    sending: '上传中 ' + pct + '%',
+    waiting: rows.some((r) => r.stopped) ? '已上传 · 有设备停止接收'
+      : rows.some((r) => r.paused) ? '已上传 · 有设备暂停' : '已上传 · 等待对方下载',
+    downloading: many ? '已接收 ' + doneN + '/' + rows.length +
+      (slowPct === null ? '' : ' · 最慢 ' + slowPct + '%')
+      : '对方下载中 ' + (rows[0] ? rows[0].pct : 0) + '%',
+    done: '已完成', error: '失败', cancelled: '已取消'
   };
+  const meta = {
+    sending: fmtSize(rec.sent) + ' / ' + fmtSize(rec.size) + (rec.speed ? ' · ' + fmtSpeed(rec.speed) : ''),
+    waiting: '已存入服务器，等待对方下载',
+    downloading: many ? doneN + '/' + rows.length + ' 台已接收'
+      : '对方已下载 ' + fmtSize(rows[0] ? rows[0].got : 0) + ' / ' + fmtSize(rec.size),
+    done: many ? rows.length + ' 台已全部接收' : '对方已下载完成',
+    cancelled: '已取消'
+  };
+  const q = (s) => rec.el.querySelector(s);
   q('.task-state').textContent = labels[rec.state] || '准备中';
   q('.task-state').className = 'task-state ' + rec.state;
-  q('.task-meta').textContent = '我 → ' + rec.toName + ' · ' + fmtSize(rec.sent) + ' / ' + fmtSize(rec.size) +
-    (rec.state === 'sending' ? ' · ' + fmtSpeed(rec.speed) : '') +
-    (rec.error ? ' · ' + rec.error : rec.note ? ' · ' + rec.note : '');
+  q('.task-meta').textContent = '我 → ' + rec.toName + ' · ' + (meta[rec.state] || '') +
+    (rec.note ? ' · ' + rec.note : '') + (rec.error ? ' · ' + rec.error : '');
   q('.bar i').style.width = pct + '%';
   q('.bar').className = 'bar ' + rec.state;
-  q('.task-cancel').style.display = (rec.state === 'sending' || rec.state === 'retry') ? '' : 'none';
+  const peer = q('.bar.rx');
+  peer.hidden = many || !rows.length || !rows[0].got;
+  if (!peer.hidden) peer.querySelector('i').style.width = rows[0].pct + '%';
+  q('.rx-list').innerHTML = many && rec.state !== 'error' ? rows.map((r) =>
+    '<div class="rx-row"><span class="rx-name">' + esc(r.name) + ' · ' +
+    (r.stopped ? '已停止' : r.paused ? '已暂停' : r.pct + '%') + '</span>' +
+    '<div class="bar rx' + (r.stopped || r.paused ? ' stopped' : '') +
+    '"><i style="width:' + r.pct + '%"></i></div></div>'
+  ).join('') : '';
+  q('.task-cancel').style.display = ['sending', 'waiting', 'downloading'].includes(rec.state) ? '' : 'none';
+  q('.task-resend').hidden = !rec.live || rec.state === 'sending';
+  q('.task-retry').hidden = rec.state !== 'error' || !rec.file;
 }
 
 // 待传输队列：入队即可见，逐项发送，可移出
@@ -1283,158 +984,127 @@ async function dispatch(item) {
     return;
   }
   if (decline) toast(decline + ' 台设备已关闭接收，本次不发：' + item.name, 'warn');
-  // 直连优先：对每个目标先确保一条可用直连（必要时当场重新协商），
-  // 只有确实协商不出来的设备才走中继。全部并行，别让最慢的一台拖住其它。
-  const p2p = [];
-  const relay = [];
-  const negMs = IS_MOBILE ? 10000 : 5000; // 移动端选文件会后台化，ICE 重连更慢
-  const checked = await Promise.all(tids.map(async (id) => [id, await ensureP2P(S.peers.get(id), negMs)]));
-  for (const [id, ok] of checked) (ok ? p2p : relay).push(id);
-
-  // 多设备并行发送：不再逐个等待，总耗时取决于最慢的一条链路
-  const jobs = [];
-  for (const id of p2p) {
-    const p = S.peers.get(id);
-    const rec = addOutbound({
-      name: file.name, size: file.size, sent: 0, state: 'sending',
-      via: 'p2p', toName: p.name, error: '', speed: 0
-    });
-    jobs.push(sendP2P(file, p, rec));
-  }
-  if (relay.length) {
-    const all = relay.length === S.peers.size && S.peers.size > 0;
-    const toName = all ? '所有人' : relay.map((id) => S.peers.get(id)?.name || '设备').join('、');
-    const rec = addOutbound({
-      name: file.name, size: file.size, sent: 0, state: 'sending',
-      via: 'relay', toName, error: '', speed: 0, note: '直连没建立起来 → 中继'
-    });
-    jobs.push(sendRelay(file, all ? '*' : relay.join(','), rec));
-  }
-  await Promise.all(jobs);
+  const all = tids.length === S.peers.size && S.peers.size > 0;
+  const toName = all ? '所有人' : tids.map((id) => S.peers.get(id)?.name || '设备').join('、');
+  const to = all ? '*' : tids.join(',');
+  const rec = addOutbound({
+    name: file.name, size: file.size, sent: 0, state: 'sending', toName, toIds: tids,
+    file, to, error: ''
+  });
+  await sendRelay(file, to, rec);
 }
 
-async function sendP2P(file, p, rec) {
-  const dc = p.dc;
-  const fid = 'f' + (++S.seq) + '-' + Date.now().toString(36);
-  // 每次传输重新采样接收方速率；先用上次的估计做起点，避免新一单又从"塞满 32MB"重来
-  p.rx = { got: 0, at: Date.now(), rate: (p.rx && p.rx.rate) || 0 };
-  // 大文件传输期间停心跳：prog/ack 已经证明双向可达，省掉小包干扰
-  clearInterval(p.pingTimer);
-  p.pingTimer = null;
-  // 直连降级为中继：统一入口，避免重复代码
-  const fallback = (why) => {
-    if (p.progs) p.progs.delete(fid);
-    try { dcSafeSend(dc, JSON.stringify({ t: 'abort', fid })); } catch (_) { /* ignore */ }
-    rec.p2pWhy = why || '直连中断'; // 中继成功后仍保留真实原因，方便排查
-    console.warn('[LAN Flow] P2P 降级中继：', rec.p2pWhy);
-    rec.state = 'retry'; rec.sent = 0; rec.via = 'relay'; rec.toName = p.name;
-    // 把直连失败的真实原因留在任务上，别再只显示笼统的"网络中断"
-    rec.note = (why || '直连中断') + ' → 改走中继';
-    updateRec(rec, true);
-    return sendRelay(file, p.id, rec).then(
-      () => {},
-      (e2) => { rec.state = 'error'; rec.error = e2.message; }
-    );
-  };
-  try {
-    const pay = p.chunk || CHUNK;
-    dc.send(JSON.stringify({
-      t: 'meta', fid, name: file.name, size: file.size,
-      mime: file.type || '', cs: pay, from: S.id, fromName: S.name
-    }));
-    // 注册进度回执映射：接收方每 ~2MB/500ms 回 prog，发送端据此推进真实进度
-    if (p.progs) p.progs.set(fid, rec);
-    const readSize = readSizeFor(file.size);
-    let off = 0;
-    let sentBytes = 0; // 已交给 DataChannel 的字节数，用于信用额度背压
-    while (off < file.size) {
-      if (rec.cancelled) throw new Error('cancelled');
-      if (p.declined && p.declined.has(fid)) throw new Error('declined');
-      if (dc.readyState !== 'open') throw new Error('连接中断');
-      // 一次异步读取大块，之后在内存中切块同步发送，避免每块一次异步往返
-      const end = Math.min(off + readSize, file.size);
-      const big = await file.slice(off, end).arrayBuffer();
-      let pos = 0;
-      while (pos < big.byteLength) {
-        if (rec.cancelled) throw new Error('cancelled');
-        if (p.declined && p.declined.has(fid)) throw new Error('declined');
-        if (dc.readyState !== 'open') throw new Error('连接中断');
-        // 信用额度背压：以接收方 prog 回报的 got 为准，限制"已发出但未确认"的字节数。
-        // 不再依赖 bufferedAmount 单独判断（WebView 下可能恒 0，导致无限入队 → OOM → 中继）。
-        const WINDOW = IS_MOBILE ? (BIG_MEM ? 8 : 6) * 1024 * 1024 : 12 * 1024 * 1024;
-        let lastAmt = dc.bufferedAmount;
-        let lastLive = Date.now();
-        while (sentBytes - ((p.rx && p.rx.got) || 0) >= WINDOW ||
-               dc.bufferedAmount > HIGH_WATER) {
-          if (rec.cancelled || dc.readyState !== 'open') throw new Error('连接中断');
-          await sleep(10);
-          const amt = dc.bufferedAmount;
-          if (amt < lastAmt || (p.rx && Date.now() - p.rx.at < 1500)) {
-            lastAmt = amt;
-            lastLive = Date.now();
-          }
-          // 真死了才降级：整整 45 秒缓冲不降、接收方字节数也不涨
-          if (Date.now() - lastLive > 45000) throw new Error('接收方 45 秒无进展');
+// 大文件走分片：单次 XHR 越短越容易在手机网络里恢复
+function sendRelay(file, to, rec) {
+  return file.size >= CHUNK_UPLOAD_MIN ? sendRelayChunks(file, to, rec) : sendRelayWhole(file, to, rec);
+}
+
+function requestUploadChunk(blob, fields, rec, onProgress) {
+  const params = new URLSearchParams();
+  for (const [k, v] of Object.entries(fields)) params.set(k, String(v));
+  return new Promise((resolve, reject) => {
+    let attempt = 0;
+    const send = () => {
+      if (rec.cancelled) return reject(new Error('cancelled'));
+      clearTimeout(rec.chunkTimer);
+      rec.chunkTimer = null;
+      const xhr = new XMLHttpRequest();
+      rec.xhr = xhr;
+      xhr.open('POST', '/api/relay/upload-chunk?' + params.toString(), true);
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.upload.onprogress = (e) => { if (!rec.cancelled) onProgress(e.loaded); };
+      const retry = (msg) => {
+        attempt++;
+        rec.xhr = null;
+        if (rec.cancelled) return reject(new Error('cancelled'));
+        if (attempt >= CHUNK_RETRIES) return reject(new Error(msg));
+        rec.chunkTimer = setTimeout(send, Math.min(2000, 250 * (2 ** (attempt - 1))));
+      };
+      xhr.onload = () => {
+        rec.xhr = null;
+        let d = {};
+        try { d = JSON.parse(xhr.responseText) || {}; } catch (_) { d = {}; }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          if (!d.ok) return retry(d.error || '分片上传失败');
+          return resolve(d);
         }
-        if (rec.cancelled) throw new Error('cancelled');
-        const len = Math.min(pay, big.byteLength - pos);
-        // send() 按规范在调用时复制数据，传视图即可，避免 slice 再拷一次
-        dc.send(new Uint8Array(big, pos, len));
-        pos += len;
-        sentBytes += len;
-        // 本地 sent 只反映"塞进了缓冲"，未确认前封顶 96%；
-        // 真实进度由接收方 prog 回执驱动（取较大值，只进不退）
-        rec.sent = Math.max(rec.sent, Math.min(off + pos, Math.floor(file.size * 0.96)));
-        updateRec(rec);
-      }
-      off = end;
-      rec.sent = Math.max(rec.sent, Math.min(off, Math.floor(file.size * 0.96)));
-      updateRec(rec);
-    }
-    dc.send(JSON.stringify({ t: 'end', fid }));
-    // P2P 数据只是进了本地缓冲，未确认前进度停在 96%，避免"秒100%假成功"
-    rec.sent = Math.floor(file.size * 0.96);
-    updateRec(rec);
-    // 关键：`end` 排在缓冲队尾，300MB 在慢链路上可能要几十秒才送完。
-    // 必须等缓冲排空后再起算 ACK 超时，否则大文件必然误判降级中继。
-    // 早到的 ACK 由 earlyAcks 暂存，waitAck 会先消费，不会丢。
-    const flushed = await waitFlush(dc, p);
-    let ack = await waitAck(p, fid, 20000);
-    if (!ack.ok && !flushed && ack.reason === '回执超时') ack = { ok: false, reason: '发送缓冲排不空' };
-    p.acks.delete(fid);
-    if (p.progs) p.progs.delete(fid);
-    if (p.declined) p.declined.delete(fid);
-    if (rec.cancelled) { rec.state = 'cancelled'; }
-    else if (ack.ok) { rec.sent = file.size; rec.state = 'done'; }
-    else {
-      let why = ack.reason || '直连中断';
-      if (!ack.ok && typeof ack.got === 'number' && file.size) {
-        const pct = Math.min(99, Math.floor(ack.got / file.size * 100));
-        why = '直连只收到 ' + pct + '%';
-      }
-      await fallback(why);
+        if (xhr.status === 403) {
+          return reject(new Error(d.error === 'declined' ? '对方已关闭接收' : (d.error || '无权上传')));
+        }
+        if (xhr.status === 409) {
+          if (d.error === 'expired' || d.error === 'cancelled') {
+            rec.chunkState = null;
+            rec.fid = '';
+          }
+          return reject(new Error(d.error === 'expired' ? '上传会话已过期，请重试' : (d.error || '会话冲突')));
+        }
+        retry('中继上传失败 ' + xhr.status);
+      };
+      xhr.onerror = () => retry('网络中断');
+      xhr.onabort = () => { rec.xhr = null; reject(new Error('cancelled')); };
+      xhr.send(blob);
+    };
+    send();
+  });
+}
+
+function chunkDoneBytes(st, size) {
+  let n = 0;
+  for (const i of st.done) n += Math.min(st.chunkSize, size - i * st.chunkSize);
+  return n;
+}
+
+async function sendRelayChunks(file, to, rec) {
+  const total = Math.ceil(file.size / CHUNK_UPLOAD_SIZE);
+  if (!rec.chunkState || rec.chunkState.total !== total || rec.chunkState.chunkSize !== CHUNK_UPLOAD_SIZE ||
+      rec.chunkState.name !== file.name || rec.chunkState.size !== file.size) {
+    rec.chunkState = { fid: rec.fid || randomId(), total, chunkSize: CHUNK_UPLOAD_SIZE,
+      name: file.name, size: file.size, done: new Set() };
+  }
+  const st = rec.chunkState;
+  rec.fid = st.fid;
+  rec.sent = chunkDoneBytes(st, file.size);
+  updateRec(rec, true);
+  try {
+    for (let i = 0; i < total; i++) {
+      if (rec.cancelled || rec.frozen) return;
+      if (st.done.has(i)) continue;
+      const start = i * st.chunkSize;
+      const end = Math.min(file.size, start + st.chunkSize);
+      const base = chunkDoneBytes(st, file.size);
+      const data = await requestUploadChunk(
+        file.slice(start, end),
+        { fid: st.fid, to, name: file.name, from: S.id, fromName: S.name,
+          size: file.size, index: i, chunks: total },
+        rec,
+        (loaded) => {
+          rec.sent = Math.min(file.size, base + loaded);
+          updateRec(rec);
+        }
+      );
+      st.done.add(i);
+      for (const n of data.received || []) st.done.add(n);
+      rec.sent = chunkDoneBytes(st, file.size);
+      updateRec(rec, true);
     }
   } catch (e) {
-    if (e.message === 'declined') {
-      // 对方明确拒收：不降级、不重发，直接·如实报错
-      rec.state = 'error';
-      rec.error = p.name + ' 已关闭接收';
-      if (p.declined) p.declined.delete(fid);
-    } else if (rec.cancelled) {
-      rec.state = 'cancelled';
-    } else {
-      // 直连中途断开：改用中继重发整个文件，仍只发给原接收方
-      await fallback(e.message === '连接中断' ? '直连断开' : e.message);
-    }
-  } finally {
-    if (p.dc && p.dc.readyState === 'open' && !p.pingTimer) startPing(p, p.dc);
+    if (rec.frozen) { updateRec(rec, true); return; }
+    rec.state = rec.cancelled ? 'cancelled' : 'error';
+    rec.error = rec.cancelled ? '' : e.message;
+    updateRec(rec, true);
+    return;
   }
+  if (rec.cancelled || rec.frozen) return;
+  rec.live = true;
+  rec.xhr = null;
+  rec.sent = file.size;
+  rec.state = peerState(rec, peerRows(rec));
   updateRec(rec, true);
 }
 
-function sendRelay(file, to, rec) {
+// 小文件仍走整包上传；进度条表示上传到服务器，对方下载进度由 SSE 单独回传
+function sendRelayWhole(file, to, rec) {
   return new Promise((resolve, reject) => {
-    // fid 由服务端生成；这里只传收件信息，进度只表示"上传到服务器"
     const params = new URLSearchParams({
       to, name: file.name, from: S.id, fromName: S.name, size: file.size
     });
@@ -1442,20 +1112,19 @@ function sendRelay(file, to, rec) {
     rec.xhr = xhr;
     xhr.open('POST', '/api/relay/upload?' + params.toString(), true);
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-    // 移动端低内存设备不以 xhr.upload.onprogress 作为完成依据，等服务端落盘响应
-    if (!IS_MOBILE) {
-      xhr.upload.onprogress = (e) => {
-        if (e.loaded > rec.sent) { rec.sent = e.loaded; updateRec(rec); }
-      };
-    }
+    xhr.upload.onprogress = (e) => {
+      if (e.loaded > rec.sent) { rec.sent = e.loaded; updateRec(rec); }
+    };
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
         let done = {};
         try { done = JSON.parse(xhr.responseText) || {}; } catch (_) { done = {}; }
         rec.fid = done.fid || rec.fid; // 服务端权威 fid，便于后续事件关联
+        rec.live = true; // 文件已在中继上，可以重新发送
+        rec.xhr = null;
         rec.sent = file.size;
-        rec.state = 'done';
-        rec.note = '已存入服务器，等待对方下载' + (rec.p2pWhy ? ' · 直连失败：' + rec.p2pWhy : '');
+        // 服务端已判定失败（relay-abort）时，别用"上传完成"覆盖真实错误
+        if (!rec.frozen) rec.state = peerState(rec, peerRows(rec));
         updateRec(rec, true);
         resolve();
       } else if (xhr.status === 403) {
@@ -1483,6 +1152,9 @@ function pickFiles() {
   if (inNeutralinoShell) {
     window.parent.postMessage({ type: 'lan-flow:pick-files' }, '*');
   } else {
+    // iOS Safari 在选中后立刻清空 input.value 会让已取出的 File 失效，
+    // 上传时表现为 XHR "网络中断"。改为下次选择前才清空。
+    fileInput.value = '';
     fileInput.click();
   }
 }
@@ -1506,26 +1178,27 @@ $('#pickBtn').addEventListener('click', (e) => { e.stopPropagation(); pickFiles(
 drop.addEventListener('click', () => pickFiles());
 fileInput.addEventListener('change', () => {
   if (fileInput.files.length) enqueue([...fileInput.files]);
-  fileInput.value = '';
 });
 
-let dragDepth = 0;
-window.addEventListener('dragenter', (e) => {
-  e.preventDefault();
-  dragDepth++;
-  drop.classList.add('over');
-});
-window.addEventListener('dragover', (e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; });
-window.addEventListener('dragleave', (e) => {
-  e.preventDefault();
-  if (--dragDepth <= 0) { dragDepth = 0; drop.classList.remove('over'); }
-});
-window.addEventListener('drop', (e) => {
-  e.preventDefault();
-  dragDepth = 0;
-  drop.classList.remove('over');
-  if (e.dataTransfer.files.length) enqueue([...e.dataTransfer.files]);
-});
+if (!SIMPLE_UI) {
+  let dragDepth = 0;
+  window.addEventListener('dragenter', (e) => {
+    e.preventDefault();
+    dragDepth++;
+    drop.classList.add('over');
+  });
+  window.addEventListener('dragover', (e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; });
+  window.addEventListener('dragleave', (e) => {
+    e.preventDefault();
+    if (--dragDepth <= 0) { dragDepth = 0; drop.classList.remove('over'); }
+  });
+  window.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dragDepth = 0;
+    drop.classList.remove('over');
+    if (e.dataTransfer.files.length) enqueue([...e.dataTransfer.files]);
+  });
+}
 
 $('#textSend').addEventListener('click', sendText);
 $('#textInput').addEventListener('keydown', (e) => {
@@ -1553,13 +1226,119 @@ $('#autoDl').addEventListener('change', (e) => {
 
 $('#clearDone').addEventListener('click', () => {
   S.outbound = S.outbound.filter((r) => {
-    const done = (r.state === 'done' || r.state === 'error' || r.state === 'cancelled');
-    if (done && r.el) r.el.remove();
+    const rows = (r.toIds || []).map((id) => (r.progress || {})[id] || {});
+    const done = r.state === 'done' || r.state === 'error' || r.state === 'cancelled' ||
+      (rows.length > 0 && rows.every((p) => p.stopped));
+    if (done) {
+      markTaskCleared(r);
+      if (r.el) r.el.remove();
+    }
     return !done;
   });
   $('#transferCount').textContent = S.outbound.length;
   $('#emptyTasks').style.display = S.outbound.length ? 'none' : '';
+  saveSnapshot();
 });
+
+// ---------------------------------------------------------------- 刷新恢复
+// 只存可序列化的展示数据；DOM / XHR / AbortController / blob URL 一律不落盘
+function saveSnapshot() {
+  try {
+    sessionStorage.setItem('lan-flow.snapshot', JSON.stringify({
+      tasks: S.outbound.map((r) => ({
+        name: r.name, size: r.size, sent: r.sent, state: r.state, fid: r.fid || '',
+        toName: r.toName, toIds: r.toIds || [], note: r.note || '', error: r.error || '',
+        cancelled: !!r.cancelled, live: !!r.live, progress: r.progress || {}
+      })),
+      files: S.downloads.map((d) => ({
+        fid: d.fid || '', name: d.name, size: d.size, download: d.download || d.name,
+        fromName: d.fromName, time: d.time, state: d.state, got: d.got || 0, error: d.error || ''
+      }))
+    }));
+  } catch (_) { /* 隐私模式下不可写 */ }
+}
+
+function restoreSnapshot() {
+  let snap;
+  try { snap = JSON.parse(sessionStorage.getItem('lan-flow.snapshot') || '{}'); } catch (_) { return; }
+  for (const r of snap.tasks || []) {
+    if (!r || !r.name || wasTaskCleared(r)) continue;
+    const task = { ...r, progress: r.progress || {} };
+    // 刷新会掐断上传，如实标注而不是让进度凭空消失
+    if (task.state === 'sending') { task.state = 'error'; task.error = '页面刷新，上传已中断'; }
+    addOutbound(task);
+  }
+  for (const d of snap.files || []) {
+    if (!d || !d.name) continue;
+    const item = { ...d, url: d.fid ? '/api/relay/file/' + d.fid + '?by=' + S.id : '', ctl: null };
+    // blob URL 与在途 fetch 已失效：回到可下载状态。
+    // 只有被刷新打断的在途下载才自动续下；已下载完的（"保存"）不再偷偷重下一遍
+    if (item.state === 'loading' || item.state === 'ready' || item.state === 'paused') {
+      item.state = 'idle'; item.got = 0;
+      if (d.state === 'loading') item.resumed = true;
+    }
+    S.downloads.push(item);
+  }
+  renderDownloads();
+}
+
+const peerName = (id) => S.peers.get(id)?.name || String(id).slice(0, 6);
+
+// 服务端是权威：刷新期间丢失的撤回 / 完成事件，用状态快照补齐
+async function syncRelayState() {
+  let data;
+  try { data = await (await fetch('/api/relay/state?for=' + encodeURIComponent(S.id))).json(); }
+  catch (_) { return; }
+  const list = data.files || [];
+  const live = new Set(list.map((f) => f.fid));
+  for (const f of list) {
+    if (f.from === S.id) {
+      if (clearedTasks.has(f.fid)) continue; // 用户已清理，不再从服务端状态恢复
+      let rec = S.outbound.find((r) => r.fid === f.fid);
+      if (!rec) rec = addOutbound({
+        name: f.name, size: f.size, sent: f.size, state: 'waiting', fid: f.fid,
+        toName: f.to.map(peerName).join('、'), toIds: f.to, error: '', live: true
+      });
+      rec.sent = f.size; rec.size = f.size; rec.toIds = f.to;
+      rec.progress = {};
+      for (const [id, got] of f.progress) rec.progress[id] = {
+        got, size: f.size, stopped: f.stopped.includes(id), paused: false
+      };
+      for (const id of f.stopped) {
+        if (!rec.progress[id]) rec.progress[id] = { got: 0, size: f.size, stopped: true };
+      }
+      if (['sending', 'waiting', 'downloading'].includes(rec.state)) {
+        rec.state = peerState(rec, peerRows(rec));
+      }
+    }
+    if (f.to.includes(S.id) && !S.downloads.some((d) => d.fid === f.fid)) {
+      const d = {
+        fid: f.fid, name: f.name, size: f.size, url: f.url, download: f.name,
+        fromName: peerName(f.from), time: fmtTime(), state: 'idle', got: 0
+      };
+      S.downloads.unshift(d);
+      if (S.autoDownload) startDownload(d, true);
+    }
+  }
+  // 服务端已无此文件：如实标注，保留历史但不留假进度
+  for (const d of S.downloads) {
+    if (d.fid && !live.has(d.fid) && d.state !== 'error' && d.state !== 'cancelled') {
+      d.state = 'error'; d.error = '文件已过期或已撤回';
+    }
+    if (d.resumed && d.state === 'idle' && live.has(d.fid) && S.autoDownload) {
+      delete d.resumed; startDownload(d, true);
+    }
+  }
+  for (const r of S.outbound) {
+    r.live = r.fid ? live.has(r.fid) : false;
+    if (r.fid && !live.has(r.fid) && ['waiting', 'downloading'].includes(r.state)) {
+      r.state = 'error'; r.error = '文件已过期或已撤回';
+    }
+    updateRec(r, true);
+  }
+  renderDownloads();
+  saveSnapshot();
+}
 
 // ---------------------------------------------------------------- 启动
 // 旧版曾注册 Service Worker，这里做一次性清理，避免其缓存继续接管页面
@@ -1575,27 +1354,25 @@ if (window.caches) {
     ))
     .catch(() => {});
 }
+if (SIMPLE_UI) {
+  $('#dropTitle').textContent = '选择文件发送';
+  $('#textInput').placeholder = '输入文字…';
+}
 $('#myName').value = S.name;
 $('#autoDl').checked = S.autoDownload;
 renderPeers();
+restoreSnapshot();
 renderDownloads();
 renderMessages();
 renderQueue();
 renderSaveDock();
 setStatus(false, '连接中…');
 connect();
+loadUploadConfig();
 setInterval(pullPeers, 45000);
+setInterval(saveSnapshot, 1000);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) return;
-  // 从后台回来：后台期间 JS 被冻结，不能把这段时间的"没有新字节"当成卡死，
-  // 否则一回到前台就把正在收的半截文件清掉（表现就是"收到一半就失败"）
-  for (const t of S.incoming.values()) t.lastGotAt = Date.now();
   pullPeers();
-  // 文件选择器/后台期间 DC 可能被关：回前台立刻尝试恢复直连，不等 15 秒自愈
-  for (const p of S.peers.values()) {
-    if (p.mode === 'relay' && !p.active && S.selected.has(p.id)) {
-      ensureP2P(p, 8000).catch(() => { /* ignore */ });
-    }
-  }
 });
-window.addEventListener('beforeunload', () => { if (S.es) S.es.close(); });
+window.addEventListener('beforeunload', () => { saveSnapshot(); if (S.es) S.es.close(); });

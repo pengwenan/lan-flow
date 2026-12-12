@@ -1,5 +1,5 @@
 // TinyJS backend: start the built LAN Flow server from executables/.
-// The front-end only needs getPort; all HTTP/SSE/WebRTC work is in the binary.
+// The front-end only needs getPort; all HTTP/SSE work is in the binary.
 
 const PORT = Number(tjs.env.LAN_FLOW_PORT) || 8787;
 let child = null;
