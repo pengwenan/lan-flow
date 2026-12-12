@@ -1,6 +1,6 @@
 {
   "name": "lan-flow",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "LAN Flow - 局域网多终端文件互传，Hono + 少量运行时依赖，npx 即开即用",
   "bin": {
     "lan-flow": "server.js"
