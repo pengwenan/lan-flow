@@ -6,6 +6,10 @@
     "lan-flow": "server.js"
   },
   "main": "server.js",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pengwenan/lan-flow"
+  },
   "files": [
     "server.js",
     "config.json",
