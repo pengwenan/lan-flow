@@ -4,7 +4,7 @@
   "title": "LAN Flow",
   "size": "1120x760",
   "id": "com.pengwa.lan-flow",
-  "version": "1.0.1",
+  "version": "1.1.1",
   "minTinyjsVersion": "0.80.0",
   "backend": "src/backend/main.js",
   "frontend": { "dir": "src/frontend" },
