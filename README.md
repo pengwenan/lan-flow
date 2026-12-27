@@ -49,7 +49,7 @@ Save and refresh the page to apply; uploads already in progress keep the chunk s
 The desktop app lives in `tinyjs-app/`: a TinyJS window with an embedded `lan-flow-server`. Same features as the `npx` version, with no Node.js installation required on the target machine.
 
 - macOS: download `lan-flow-1.1.2.dmg` and drag `LAN Flow.app` to Applications
-- Windows: extract `lan-flow-1.1.2-win.zip` and run `LAN Flow.exe`
+- Windows: run `lan-flow-1.1.2-setup.exe` and follow the setup wizard (installs to `%LOCALAPPDATA%\Programs\LAN Flow` by default)
 
 Build:
 
@@ -58,7 +58,7 @@ npm run build:mac   # macOS
 npm run build:win   # Windows
 ```
 
-Output is in `tinyjs-app/dist/`; CI artifacts are `lan-flow-macos` / `lan-flow-win`.
+Output is in `tinyjs-app/dist/`; the Windows setup wizard is packaged with NSIS (`scripts/windows-installer.nsi`) in CI. CI artifacts are `lan-flow-macos` / `lan-flow-win`.
 
 ## Features
 

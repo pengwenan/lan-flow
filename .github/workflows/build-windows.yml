@@ -36,14 +36,36 @@ jobs:
           & $installer
           Add-Content -Path $env:GITHUB_PATH -Value $env:TINYJS_HOME -Encoding utf8
 
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          $makensis = @(
+            "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+            "${env:ProgramFiles}\NSIS\makensis.exe",
+            "${env:ProgramData}\chocolatey\lib\nsis\tools\makensis.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $makensis) { throw 'makensis.exe not found after installing NSIS' }
+          Add-Content -Path $env:GITHUB_PATH -Value (Split-Path $makensis) -Encoding utf8
+
       - name: Build Windows package
         run: npm run build:win
+
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $version = node -p "require('./package.json').version"
+          $source = (Resolve-Path 'tinyjs-app/.build/publish-stage/lan-flow').Path
+          $outfile = Join-Path (Resolve-Path 'tinyjs-app/dist/publish').Path "lan-flow-$version-setup.exe"
+          & makensis "/DVERSION=$version" "/DSOURCE=$source" "/DOUTFILE=$outfile" 'scripts/windows-installer.nsi'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: lan-flow-win
           path: |
+            tinyjs-app/dist/publish/*.exe
             tinyjs-app/dist/publish/*.zip
             tinyjs-app/dist/publish/manifest.json
           if-no-files-found: error
@@ -52,6 +74,4 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            tinyjs-app/dist/publish/*.zip
-            tinyjs-app/dist/publish/manifest.json
+          files: tinyjs-app/dist/publish/*.exe
