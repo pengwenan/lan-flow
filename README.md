@@ -1,30 +1,32 @@
 # LAN Flow
 
-局域网多终端文件互传工具。Hono + 少量运行时依赖，浏览器原生 API，无需联网。文件走 HTTP 中继：上传即落盘，服务端通过 SSE `relay-file` 通知对端下载，并把对方下载进度回传给发送端。
+[English](README.md) | [中文](README_zh.md)
 
-## 一键运行
+Transfer files between devices on the same local network. Built with Hono and a minimal set of runtime dependencies, using native browser APIs — no internet required. Files go through an HTTP relay: uploads are written to disk, the server notifies peers via SSE `relay-file` to download, and the peer's download progress is sent back to the sender.
 
-需要 Node.js **>=22.12**。
+## Quick Start
+
+Requires Node.js **>=22.12**.
 
 ```bash
 npx lan-flow
 ```
 
-启动后会自动打开本机浏览器（`http://127.0.0.1:8787`）。同一局域网内的设备可打开终端提示的地址加入。
+This opens your local browser automatically (`http://127.0.0.1:8787`). Devices on the same LAN can join using the address printed in the terminal.
 
-自定义端口：
+Custom port:
 
 ```bash
 PORT=9000 npx lan-flow
 ```
 
-无头服务器 / 不想自动打开浏览器：
+Headless server / don't open a browser:
 
 ```bash
 NO_OPEN=1 npx lan-flow
 ```
 
-上传分片配置：编辑根目录下的 `config.json`：
+Chunked upload settings: edit `config.json` in the project root:
 
 ```json
 {
@@ -36,40 +38,40 @@ NO_OPEN=1 npx lan-flow
 }
 ```
 
-- `chunkSizeMB`：单片大小，1–256，默认 16
-- `chunkThresholdMB`：超过该大小才分片，1–4096，默认 16
-- `chunkRetries`：单片失败重试次数，0–10，默认 6
+- `chunkSizeMB`: chunk size, 1–256, default 16
+- `chunkThresholdMB`: minimum file size to use chunking, 1–4096, default 16
+- `chunkRetries`: retry count per failed chunk, 0–10, default 6
 
-保存后刷新页面即可生效；进行中的上传仍按开始时的分片大小完成。
+Save and refresh the page to apply; uploads already in progress keep the chunk size they started with.
 
-## 桌面端
+## Desktop App
 
-桌面端在 `tinyjs-app/`：TinyJS 窗口 + 内置 `lan-flow-server`。功能与 npx 版一致，目标机器无需安装 Node。
+The desktop app lives in `tinyjs-app/`: a TinyJS window with an embedded `lan-flow-server`. Same features as the `npx` version, with no Node.js installation required on the target machine.
 
-- macOS：下载 `lan-flow-1.1.1.dmg`，把 `LAN Flow.app` 拖进「应用程序」
-- Windows：解压 `lan-flow-1.1.1-win.zip`，运行 `LAN Flow.exe`
+- macOS: download `lan-flow-1.1.2.dmg` and drag `LAN Flow.app` to Applications
+- Windows: extract `lan-flow-1.1.2-win.zip` and run `LAN Flow.exe`
 
-构建：
+Build:
 
 ```bash
 npm run build:mac   # macOS
 npm run build:win   # Windows
 ```
 
-产物在 `tinyjs-app/dist/`；CI artifact 为 `lan-flow-macos` / `lan-flow-win`。
+Output is in `tinyjs-app/dist/`; CI artifacts are `lan-flow-macos` / `lan-flow-win`.
 
-## 特性
+## Features
 
-- 多设备互传，房间内自动发现，支持改名与接收白名单
-- HTTP 中继：上传落盘后通知对端下载，上传与下载进度实时可见
-- 上传、下载可随时取消；已落盘文件可由发送方撤回，服务器立即停止提供下载
-- 上传进度与对方下载进度分开显示，不把“已上传”当成“对方已收到”
-- 桌面直接下载；移动端走系统分享 / 保存到「文件」
-- 二维码扫码加入（离线手写 QR 生成）
+- Multi-device transfer with automatic discovery in a room; rename devices and set a receive allowlist
+- HTTP relay: uploads land on disk before peers are notified; upload and download progress are shown in real time
+- Cancel uploads or downloads at any time; the sender can revoke a landed file and the server stops serving it immediately
+- Upload progress and peer download progress are shown separately — "uploaded" is not treated as "received"
+- Direct download on desktop; system share / Save to Files on mobile
+- Join via QR code (offline QR generation)
 
-## 开发
+## Development
 
-源码在 `src/`，构建产物在 `dist/`。改源码后需重新构建：
+Source is in `src/`, built assets in `dist/`. Rebuild after changing source:
 
 ```bash
 npm install
@@ -77,7 +79,7 @@ npm run minify
 node server.js
 ```
 
-`server.js` 优先服务 `dist/`，不存在时回退 `src/`。
+`server.js` serves `dist/` first and falls back to `src/` if absent.
 
 ## License
 
