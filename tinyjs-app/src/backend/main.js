@@ -45,3 +45,17 @@ export async function onQuit() {
   if (!child) return;
   try { child.kill(); } catch (_) {}
 }
+
+export async function onUpdateAvailable(info, app) {
+  try {
+    const ok = await app.dialog.confirm(
+      `发现新版本 ${info.latest}`,
+      {
+        detail: `当前版本 ${info.current}，是否下载并安装更新？安装后应用会自动重启。`,
+        ok: '立即更新',
+        cancel: '稍后'
+      }
+    );
+    if (ok) await app.update.install();
+  } catch (_) {}
+}

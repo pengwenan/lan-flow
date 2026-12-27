@@ -59,6 +59,7 @@ jobs:
           $outfile = Join-Path (Resolve-Path 'tinyjs-app/dist/publish').Path "lan-flow-$version-setup.exe"
           & makensis "/DVERSION=$version" "/DSOURCE=$source" "/DOUTFILE=$outfile" 'scripts/windows-installer.nsi'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item 'tinyjs-app/dist/publish/manifest.json' 'tinyjs-app/dist/publish/manifest-win.json'
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
@@ -67,11 +68,14 @@ jobs:
           path: |
             tinyjs-app/dist/publish/*.exe
             tinyjs-app/dist/publish/*.zip
-            tinyjs-app/dist/publish/manifest.json
+            tinyjs-app/dist/publish/manifest-win.json
           if-no-files-found: error
 
       - name: Publish Release assets
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: tinyjs-app/dist/publish/*.exe
+          files: |
+            tinyjs-app/dist/publish/*.exe
+            tinyjs-app/dist/publish/*.zip
+            tinyjs-app/dist/publish/manifest-win.json

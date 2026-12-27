@@ -9,5 +9,16 @@
   "backend": "src/backend/main.js",
   "frontend": { "dir": "src/frontend" },
   "icon": "resources/dist/icons/icon-512.png",
-  "api": { "disable": ["*"], "enable": ["getPort"] }
+  "api": { "disable": ["*"], "enable": ["getPort"] },
+  "update": { "auto": "daily" },
+  "macos": {
+    "update": {
+      "url": "https://github.com/pengwenan/lan-flow/releases/latest/download/manifest-macos.json"
+    }
+  },
+  "windows": {
+    "update": {
+      "url": "https://github.com/pengwenan/lan-flow/releases/latest/download/manifest-win.json"
+    }
+  }
 }

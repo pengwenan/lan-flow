@@ -49,7 +49,13 @@ jobs:
           porf --version
 
       - name: Build macOS package
-        run: npm run build:mac
+        shell: bash
+        run: |
+          npm run build:mac
+          cp tinyjs-app/dist/*.dmg "$RUNNER_TEMP/"
+          (cd tinyjs-app && tinyjs publish)
+          cp "$RUNNER_TEMP"/*.dmg tinyjs-app/dist/
+          cp tinyjs-app/dist/publish/manifest.json tinyjs-app/dist/publish/manifest-macos.json
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
@@ -57,10 +63,15 @@ jobs:
           name: lan-flow-macos
           path: |
             tinyjs-app/dist/*.dmg
+            tinyjs-app/dist/publish/lan-flow-*.zip
+            tinyjs-app/dist/publish/manifest-macos.json
           if-no-files-found: error
 
       - name: Publish Release assets
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: tinyjs-app/dist/*.dmg
+          files: |
+            tinyjs-app/dist/*.dmg
+            tinyjs-app/dist/publish/lan-flow-*.zip
+            tinyjs-app/dist/publish/manifest-macos.json
