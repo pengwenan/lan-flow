@@ -48,8 +48,8 @@ Save and refresh the page to apply; uploads already in progress keep the chunk s
 
 The desktop app lives in `tinyjs-app/`: a TinyJS window with an embedded `lan-flow-server`. Same features as the `npx` version, with no Node.js installation required on the target machine.
 
-- macOS: download `lan-flow-1.1.2.dmg` and drag `LAN Flow.app` to Applications
-- Windows: run `lan-flow-1.1.2-setup.exe` and follow the setup wizard (installs to `%LOCALAPPDATA%\Programs\LAN Flow` by default)
+- macOS: download `lan-flow-1.1.3.dmg` and drag `LAN Flow.app` to Applications
+- Windows: run `lan-flow-1.1.3-setup.exe` and follow the setup wizard (installs to `%LOCALAPPDATA%\Programs\LAN Flow` by default)
 
 Build:
 

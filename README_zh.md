@@ -48,8 +48,8 @@ NO_OPEN=1 npx lan-flow
 
 桌面端在 `tinyjs-app/`：TinyJS 窗口 + 内置 `lan-flow-server`。功能与 npx 版一致，目标机器无需安装 Node。
 
-- macOS：下载 `lan-flow-1.1.2.dmg`，把 `LAN Flow.app` 拖进「应用程序」
-- Windows：运行 `lan-flow-1.1.2-setup.exe`，按安装向导完成安装（默认安装到 `%LOCALAPPDATA%\Programs\LAN Flow`）
+- macOS：下载 `lan-flow-1.1.3.dmg`，把 `LAN Flow.app` 拖进「应用程序」
+- Windows：运行 `lan-flow-1.1.3-setup.exe`，按安装向导完成安装（默认安装到 `%LOCALAPPDATA%\Programs\LAN Flow`）
 
 构建：
 
