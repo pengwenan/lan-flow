@@ -18,6 +18,7 @@ const { serve } = require('@hono/node-server');
 const { RESPONSE_ALREADY_SENT } = require('@hono/node-server/utils/response');
 
 // ---------------------------------------------------------------- 常量
+const VERSION = '1.1.3';
 const PORT = Number(process.env.PORT) || 8787;
 const BIND = process.env.BIND || '0.0.0.0';
 // LAN_FLOW_ROOT：二进制打包时把静态资源根指到二进制所在目录
@@ -30,6 +31,52 @@ const HEARTBEAT = 20000;
 // 单个 SSE 客户端的排队上限；慢客户端超限直接断开，让前端重连
 const SSE_QUEUE_LIMIT = 512 * 1024;
 const UPLOAD_TIMEOUT = 10 * 60 * 1000;
+
+// 启动时在终端打印的 LANFLOW 艺术字（纯实心方块，终端字体下不会错位）
+const BANNER_LINES = [
+  '█       ███   █   █  █████  █       ███   █   █',
+  '█      █   █  ██  █  █      █      █   █  █   █',
+  '█      █████  █ █ █  ████   █      █   █  █ █ █',
+  '█      █   █  █  ██  █      █      █   █  █ █ █',
+  '█████  █   █  █   █  █      █████   ███    █ █'
+];
+
+const COLOR = !process.env.NO_COLOR && (process.stdout.isTTY || !!process.env.FORCE_COLOR);
+const TRUECOLOR = COLOR && (
+  process.platform !== 'win32' || !!process.env.WT_SESSION || !!process.env.COLORTERM ||
+  /256color|truecolor/i.test(process.env.TERM || '') || !!process.env.FORCE_COLOR
+);
+const accent = (s) => !COLOR ? s
+  : TRUECOLOR ? '\x1b[1;38;2;20;200;145m' + s + '\x1b[0m'
+  : '\x1b[1;32m' + s + '\x1b[0m';
+
+// 品牌绿渐变（左亮右深 + 上亮下深），NO_COLOR / 非 TTY 时退回纯色
+function banner() {
+  if (!COLOR) return BANNER_LINES.join('\n');
+  if (!TRUECOLOR) return '\x1b[92m' + BANNER_LINES.join('\n') + '\x1b[0m';
+  const from = [58, 230, 168];
+  const to = [12, 104, 84];
+  const width = Math.max(...BANNER_LINES.map((l) => l.length));
+  const rows = BANNER_LINES.length - 1;
+  return BANNER_LINES.map((line, row) => {
+    let out = '';
+    let cur = '';
+    for (let col = 0; col < line.length; col++) {
+      const ch = line[col];
+      if (ch === ' ') {
+        if (cur) { out += '\x1b[0m'; cur = ''; }
+        out += ch;
+        continue;
+      }
+      const t = (col / width) * 0.65 + (row / rows) * 0.35;
+      const rgb = from.map((v, i) => Math.round(v + (to[i] - v) * t));
+      const code = `\x1b[38;2;${rgb[0]};${rgb[1]};${rgb[2]}m`;
+      if (code !== cur) { out += code; cur = code; }
+      out += ch;
+    }
+    return cur ? out + '\x1b[0m' : out;
+  }).join('\n');
+}
 
 // 上传分片配置：改 config.json 后无需重启，下一次上传 / 页面刷新即生效
 const CONFIG_FILE = path.join(ROOT_DIR, 'config.json');
@@ -54,7 +101,7 @@ function uploadConfig() {
     cfg.chunkThreshold = number(u.chunkThresholdMB, 16, 1, 4096) * 1024 * 1024;
     cfg.chunkRetries = number(u.chunkRetries, 6, 0, 10);
   } catch (e) {
-    if (e.code !== 'ENOENT') console.warn('[config] config.json 无效，使用默认值：' + e.message);
+    if (e.code !== 'ENOENT') console.warn('[config] Invalid config.json, using defaults: ' + e.message);
   }
   uploadConfigCache = { mtime, value: cfg };
   return cfg;
@@ -239,6 +286,7 @@ app.get('/api/info', (c) => {
   const cfg = uploadConfig();
   return json(c, 200, {
     ok: true,
+    version: VERSION,
     port: PORT,
     addresses: lanAddresses(),
     peers: clients.size,
@@ -788,20 +836,17 @@ function openBrowser(url) {
 
 server.on('listening', () => {
   const addrs = lanAddresses();
-  const line = '='.repeat(58);
-  console.log('\n' + line);
-  console.log('  LAN Flow  局域网文件互传  |  Hono + 少量运行时依赖');
-  console.log(line);
-  console.log('  本机预览:  http://127.0.0.1:' + PORT);
+  console.log(banner() + '\n');
+  console.log('  ' + accent('LAN Flow v' + VERSION) + '\n');
+  console.log('  Local:  http://127.0.0.1:' + PORT);
   if (addrs.length === 0) {
-    console.log('  未检测到局域网 IPv4，请检查 Wi-Fi / 网线连接');
+    console.log('  LAN:    no IPv4 address found');
   } else {
-    console.log('  其他设备打开以下任一地址（需同一 Wi-Fi / 局域网）:');
-    for (const a of addrs) console.log('    ' + a.url.padEnd(30) + ' [' + a.iface + ']');
+    addrs.forEach((a, i) => {
+      console.log((i === 0 ? '  LAN:    ' : '          ') + a.url + '  [' + a.iface + ']');
+    });
   }
-  console.log(line);
-  console.log('  文件上传到本机服务器后落盘，再通知对端下载');
-  console.log('  Ctrl+C 退出\n');
+  console.log('\n  Ctrl+C to stop\n');
   openBrowser('http://127.0.0.1:' + PORT);
 });
 
@@ -812,7 +857,7 @@ server.on('clientError', (err, socket) => {
 
 server.on('error', (e) => {
   if (e.code === 'EADDRINUSE') {
-    console.error('端口 ' + PORT + ' 已被占用，换一个：PORT=9000 node server.js');
+    console.error('Port ' + PORT + ' is in use. Try: PORT=9000 node server.js');
   } else {
     console.error(e.message);
   }

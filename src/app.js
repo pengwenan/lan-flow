@@ -369,7 +369,13 @@ async function loadUploadConfig() {
     const r = await fetch('/api/info', { cache: 'no-store' });
     if (!r.ok) return;
     const d = await r.json();
-    if (d && d.ok) applyUploadConfig(d.uploadConfig);
+    if (d && d.ok) {
+      applyUploadConfig(d.uploadConfig);
+      if (d.version) {
+        const badge = document.getElementById('appVersion');
+        if (badge) badge.textContent = 'v' + d.version;
+      }
+    }
   } catch (_) { /* 离线时保留默认值 */ }
 }
 
