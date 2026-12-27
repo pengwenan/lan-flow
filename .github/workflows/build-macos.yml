@@ -7,7 +7,7 @@ on:
       - 'v*'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-macos:
@@ -58,3 +58,9 @@ jobs:
           path: |
             tinyjs-app/dist/*.dmg
           if-no-files-found: error
+
+      - name: Publish Release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: tinyjs-app/dist/*.dmg

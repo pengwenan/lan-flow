@@ -7,7 +7,7 @@ on:
       - 'v*'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-windows:
@@ -47,3 +47,11 @@ jobs:
             tinyjs-app/dist/publish/*.zip
             tinyjs-app/dist/publish/manifest.json
           if-no-files-found: error
+
+      - name: Publish Release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            tinyjs-app/dist/publish/*.zip
+            tinyjs-app/dist/publish/manifest.json
